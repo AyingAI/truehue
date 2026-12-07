@@ -23,7 +23,11 @@ TrueHue 是一款开源 Android 相机，适合拍夜街、室内暖灯和远处
 
 ## 获取与安装
 
-**v0.8.1 开发版可从当前源码构建安装。** 已发布版本的源码可从 GitHub 发布页下载。[查看已发布版本](https://github.com/AyingAI/truehue/releases)
+**直接下载 APK 安装（推荐）：** 前往 [v0.8.1 发布页](https://github.com/AyingAI/truehue/releases/tag/v0.8.1) 下载 `truehue-v0.8.1-release.apk`（页面附有 `.sha256` 校验文件），在 Android 12 及以上手机上直接安装。
+
+> 如之前安装过本地构建的调试版（Debug），首次切换至正式签名版需先卸载旧版再安装；已拍摄并保存在 `DCIM/TrueHue/` 的照片会保留，后续正式签名版本可直接覆盖升级。
+
+**从源码构建：** 在发布页下载 `Source code` 并解压。
 
 1. 安装 JDK 17，并通过 Android Studio 的 SDK Manager 安装 Android Platform 35、Build Tools 35.0.0 和 Platform Tools。将 `ANDROID_HOME` 指向 Android SDK 目录。
 2. 在手机上打开 USB 调试，用数据线连接电脑，并在手机上确认授权。
@@ -33,7 +37,7 @@ TrueHue 是一款开源 Android 相机，适合拍夜街、室内暖灯和远处
 ./gradlew :app:installDebug
 ```
 
-Windows 使用 `gradlew.bat :app:installDebug`。覆盖安装时，应用需要使用与手机上已有版本相同的签名。
+Windows 使用 `gradlew.bat :app:installDebug`。如需构建正式签名版，可在本地创建 `key.properties`（已加入 `.gitignore` 忽略，无需提交到 Git）配置签名信息后运行 `./gradlew :app:assembleRelease`。
 
 ## 拍第一张照片
 

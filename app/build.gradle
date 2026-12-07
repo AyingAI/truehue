@@ -2,6 +2,12 @@ plugins {
     id 'com.android.application'
 }
 
+def releaseKeyFile = rootProject.file('key.properties')
+def releaseKey = new Properties()
+if (releaseKeyFile.exists()) {
+    releaseKeyFile.withInputStream { releaseKey.load(it) }
+}
+
 android {
     namespace 'com.truehue.camera'
     compileSdk 35
@@ -14,6 +20,29 @@ android {
         versionCode 14
         versionName '0.8.1'
         testInstrumentationRunner 'com.truehue.camera.LensSmoke'
+    }
+
+    signingConfigs {
+        if (releaseKey.getProperty('storeFile')) {
+            release {
+                storeFile file(releaseKey.getProperty('storeFile'))
+                storePassword releaseKey.getProperty('storePassword')
+                keyAlias releaseKey.getProperty('keyAlias')
+                keyPassword releaseKey.getProperty('keyPassword')
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigs.findByName('release') != null) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
 
     compileOptions {
