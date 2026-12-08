@@ -426,15 +426,31 @@ public final class LensSmoke extends Instrumentation {
         onUi(() -> { ui.gallery.performClick(); return null; });
         await("照片回看", () -> onUi(() -> hasText("在相册中打开")), ui);
         screenshot(context, "review");
-        boolean returned = onUi(() -> {
-            java.util.ArrayList<View> matches = new java.util.ArrayList<>();
-            for (View root : WindowInspector.getGlobalWindowViews()) {
-                root.findViewsWithText(matches, "回到取景", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
-            }
-            return matches.stream().filter(View::isShown).findFirst().map(View::performClick).orElse(false);
-        });
+        if (Boolean.parseBoolean(args.getString("screenshots", "false"))) {
+            onUi(() -> clickContentDesc("全部照片"));
+            await("暗房灯箱", () -> onUi(() -> hasText("暗房灯箱")), ui);
+            screenshot(context, "lighttable");
+            onUi(() -> clickContentDesc("返回单张查看"));
+            await("返回单张", () -> onUi(() -> hasText("色票印样")), ui);
+            clickDialogText("色票印样");
+            await("色票印样就绪", () -> onUi(() -> hasText("已从照片真实像素提取")), ui);
+            screenshot(context, "printlight");
+            clickDialogText("暗房炭黑");
+            screenshot(context, "printdark");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            await("关闭色票印样", () -> onUi(() -> !hasText("暗房炭黑") && hasText("在相册中打开")), ui);
+        }
+        boolean returned = onUi(() -> clickContentDesc("回到取景"));
         if (!returned || !waitFor(4000, () -> onUi(() -> !hasText("在相册中打开"))))
             throw new AssertionError("未返回取景");
+    }
+
+    private boolean clickContentDesc(String desc) {
+        java.util.ArrayList<View> matches = new java.util.ArrayList<>();
+        for (View root : WindowInspector.getGlobalWindowViews()) {
+            root.findViewsWithText(matches, desc, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        }
+        return matches.stream().filter(View::isShown).findFirst().map(View::performClick).orElse(false);
     }
 
     private void verifyHeaderTargets(CameraScreen ui) {

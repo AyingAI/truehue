@@ -24,6 +24,10 @@ gradle-local.properties
 *.key
 *.p8
 
+# Python cache
+__pycache__/
+*.pyc
+
 # Personal camera captures and local test output
 /samples/
 /captures/

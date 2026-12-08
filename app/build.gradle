@@ -17,8 +17,8 @@ android {
         applicationId 'com.truehue.camera'
         minSdk 31
         targetSdk 35
-        versionCode 14
-        versionName '0.8.1'
+        versionCode 15
+        versionName '0.9.0'
         testInstrumentationRunner 'com.truehue.camera.LensSmoke'
     }
 
@@ -38,7 +38,9 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (signingConfigs.findByName('release') != null) {
                 signingConfig signingConfigs.release
             }

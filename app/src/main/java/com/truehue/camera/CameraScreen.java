@@ -5,9 +5,17 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -35,49 +43,73 @@ import android.widget.TextView;
 import java.util.Locale;
 import java.util.function.Consumer;
 
-/** Pure neutral obsidian optical UI with live telemetry, horizon, histogram, and tactile dials. */
+/** Sculpted 3D Hasselblad-inspired Dark Gunmetal Titanium optical instrument UI. */
 final class CameraScreen extends LinearLayout {
-    static final int BG = 0xff09090a, PANEL = 0xff141416, ELEVATED = 0xff1e1e22;
-    static final int INK = 0xfff5f5f2, MUTED = 0xff8e8e93, ACCENT = 0xffe8a838, LINE = 0xff2a2a2e;
-    private static final int FINDER = 0xff050506;
-    private static final int SELECTED = 0xff27272c;
-    private static final int ACCENT_PILL = 0x26e8a838;
+    static final int BG = 0xff0b0b0c, TITANIUM_BG = 0xff11100f, PANEL = 0xff181614, ELEVATED = 0xff221f1c;
+    static final int INK = 0xfff4f1ea, MUTED = 0xff8d877f, ACCENT = 0xffe89b3c, LINE = 0xff2f2b26;
+    private static final int FINDER = 0xff060607;
+    private static final int SELECTED = 0x33e89b3c;
+    private static final int ACCENT_PILL = 0x24e89b3c;
     private static final PathInterpolator EASE_OUT = new PathInterpolator(.16f, 1f, .3f, 1f);
 
-    static final int TRAY_LENS = 0, TRAY_FILTER = 1, TRAY_EV = 2, TRAY_WB = 3;
+    static final int TRAY_LENS = 0, TRAY_FILTER = 1, TRAY_EV = 2, TRAY_WB = 3, TRAY_ZOOM = 4;
 
     final FrameLayout viewport, surfaceHost;
     final FinderOverlay overlay;
     final TextView prompt, action, status, dimensions, telemetry, evBadge;
     final TextView modeBadge, hdrToggle, dngToggle;
     final FrameLayout gallery;
-    final Mark helpButton, mode, shutter, filterButton, gridButton;
+    final Mark helpButton, mode, filterButton, gridButton;
+    final ShutterButton shutter;
     final LensRail lensBar, filterBar;
-    final TextView evChip, wbChip, evReadout, wbReadout, filterDesc, filterCaption;
+    final TextView evChip, wbChip, evReadout, wbReadout, filterDesc, filterCaption, filterCompareBtn;
     final TextView evResetBtn, evCloseBtn, wbCloseBtn;
     final LinearLayout wbPresetRow;
     final DialWheel evWheel, wbWheel;
+    final ZoomRulerView zoomRuler;
+    final TextView zoomReadout, zoomResetBtn, zoomCloseBtn;
     final ImageView thumbnail, rawPreview;
 
-    private final LinearLayout lensRow, filterTray, evTray, wbTray;
+    private final LinearLayout header, deck, metaStrip, quickCapsule;
+    private final FrameLayout stageFrame, printCard;
+    private final LinearLayout lensRow, zoomTray, filterTray, evTray, wbTray;
+    private final View hdrDivider;
     private final Mark galleryMark;
-    private final GalleryRing galleryRing;
-    private final View curtain, exposureBlink;
+    private final DarkroomWellView darkroomWell;
+    private final SafelightJewel safelightJewel;
+    private final LiveLightBadge liveLightBadge;
+    private final FinderFrame finderFrame;
+    private final View curtain;
+    private final LeafShutterBlink exposureBlink;
+    private TactileEngine tactile;
+    private boolean titaniumChassis = true;
     private boolean hasLenses, proInfoVisible, galleryHasPhoto, galleryProcessing;
     private int activeTray = TRAY_LENS;
     private float aspect = 0.75f;
+    private float tiltX, tiltY;
+    private long lastTiltMs;
+    private float liveZoomFactor = 1f;
+    private int liveZoomMm;
+    private int sceneAmbientColor = 0xffe89b3c;
+    private int liveKelvin;
+    private final Runnable collapseZoomTask = () -> {
+        if (activeTray == TRAY_ZOOM) {
+            showTray(TRAY_LENS);
+        }
+    };
 
     CameraScreen(Context context) {
         super(context);
         setOrientation(VERTICAL);
-        setBackgroundColor(BG);
+        setBackgroundColor(TITANIUM_BG);
         useSystemInsets(this);
 
-        // 1. Top status and controls. Use a second row when the labels need more space.
+        // 1. Minimal Sculpted Dark Gunmetal Top Plate
         LinearLayout quickChips = new LinearLayout(context);
         quickChips.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout headerTools = new LinearLayout(context);
-        LinearLayout header = new LinearLayout(context) {
+        headerTools.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        header = new LinearLayout(context) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int unconstrained = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
                 quickChips.measure(unconstrained, unconstrained);
@@ -93,42 +125,51 @@ final class CameraScreen extends LinearLayout {
             }
         };
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(14), dp(2), dp(10), dp(2));
+        header.setPadding(dp(14), dp(2), dp(8), dp(2));
         addView(header, row(-2));
         header.addView(quickChips, new LayoutParams(0, -2, 1));
         LayoutParams toolsSize = new LayoutParams(-2, -2);
         toolsSize.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         header.addView(headerTools, toolsSize);
 
-        ImageView logo = new ImageView(context);
-        logo.setImageResource(R.drawable.ic_camera);
-        logo.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams logoLp = square(20);
-        logoLp.setMarginEnd(dp(8));
-        quickChips.addView(logo, logoLp);
+        quickCapsule = new LinearLayout(context);
+        quickCapsule.setOrientation(HORIZONTAL);
+        quickCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        quickCapsule.setPadding(dp(3), dp(3), dp(3), dp(3));
+        quickCapsule.setBackground(rounded(0xff0f0e0d, 16, 0xff2b2722));
+        quickChips.addView(quickCapsule, new LayoutParams(-2, -2));
 
-        modeBadge = pill("原彩", 11, INK, ELEVATED, LINE);
+        modeBadge = pill("原彩", 11, INK, 0xff1e1c19, 0);
         modeBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        quickChips.addView(modeBadge, pillLp(5));
+        modeBadge.setLetterSpacing(0.04f);
+        quickCapsule.addView(modeBadge, new LayoutParams(-2, -2));
 
-        hdrToggle = pill("亮彩", 11, MUTED, PANEL, LINE);
+        hdrDivider = headerDivider(context);
+        quickCapsule.addView(hdrDivider, dividerLp());
+
+        hdrToggle = pill("亮彩", 11, MUTED, 0, 0);
         hdrToggle.setContentDescription("高光亮彩开关，原 ProXDR");
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) hdrToggle.setVisibility(GONE);
-        quickChips.addView(hdrToggle, pillLp(5));
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            hdrToggle.setVisibility(GONE);
+            hdrDivider.setVisibility(GONE);
+        }
+        quickCapsule.addView(hdrToggle, new LayoutParams(-2, -2));
 
-        dngToggle = pill("存底片", 11, MUTED, PANEL, LINE);
+        quickCapsule.addView(headerDivider(context), dividerLp());
+
+        dngToggle = pill("底片", 11, MUTED, 0, 0);
         dngToggle.setContentDescription("同时保存专业底片（DNG）开关");
-        quickChips.addView(dngToggle, pillLp(5));
+        quickCapsule.addView(dngToggle, new LayoutParams(-2, -2));
 
-        helpButton = headerButton(headerTools, Mark.HELP, 5, "新手指南与名词说明", "使用指南");
-        gridButton = headerButton(headerTools, Mark.GRID, 5, "构图辅助线与水平仪", "辅助线与水平仪");
-        mode = headerButton(headerTools, Mark.SETTINGS, 4, "拍摄设置", "拍摄设置");
+        helpButton = headerButton(headerTools, Mark.HELP, 7, "新手指南与名词说明", "使用指南");
+        gridButton = headerButton(headerTools, Mark.GRID, 7, "构图辅助线与水平仪", "辅助线与水平仪");
+        mode = headerButton(headerTools, Mark.SETTINGS, 7, "拍摄设置", "拍摄设置");
 
-        // 2. Full-Width 4:3 Edge-to-Edge Viewfinder Stage
-        FrameLayout stage = new FrameLayout(context) {
+        // 2. 3D Recessed Waist-Level Medium-Format Optical Hood & Viewfinder Stage
+        stageFrame = new FrameLayout(context) {
             @Override protected void onMeasure(int w, int h) {
-                int width = Math.max(0, View.MeasureSpec.getSize(w));
-                int height = Math.max(0, View.MeasureSpec.getSize(h) - dp(4));
+                int width = Math.max(0, View.MeasureSpec.getSize(w) - getPaddingLeft() - getPaddingRight());
+                int height = Math.max(0, View.MeasureSpec.getSize(h) - getPaddingTop() - getPaddingBottom());
                 int fittedWidth = Math.min(width, Math.round(height * aspect));
                 FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) viewport.getLayoutParams();
                 box.width = fittedWidth;
@@ -136,10 +177,12 @@ final class CameraScreen extends LinearLayout {
                 super.onMeasure(w, h);
             }
         };
-        addView(stage, new LayoutParams(-1, 0, 1));
+        stageFrame.setPadding(dp(6), dp(3), dp(6), dp(3));
+        addView(stageFrame, new LayoutParams(-1, 0, 1));
+
         viewport = new FrameLayout(context);
         viewport.setBackgroundColor(FINDER);
-        stage.addView(viewport, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        stageFrame.addView(viewport, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         surfaceHost = new FrameLayout(context);
         viewport.addView(surfaceHost, new FrameLayout.LayoutParams(-1, -1));
         rawPreview = new ImageView(context);
@@ -152,11 +195,10 @@ final class CameraScreen extends LinearLayout {
         curtain = new View(context);
         curtain.setBackgroundColor(FINDER);
         viewport.addView(curtain, new FrameLayout.LayoutParams(-1, -1));
-        exposureBlink = new View(context);
-        exposureBlink.setBackgroundColor(FINDER);
-        exposureBlink.setAlpha(0f);
+        exposureBlink = new LeafShutterBlink(context);
         viewport.addView(exposureBlink, new FrameLayout.LayoutParams(-1, -1));
-        viewport.addView(new FinderFrame(context), new FrameLayout.LayoutParams(-1, -1));
+        finderFrame = new FinderFrame(context);
+        viewport.addView(finderFrame, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout message = column();
         viewport.addView(message, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
@@ -173,43 +215,58 @@ final class CameraScreen extends LinearLayout {
         message.addView(action, new LayoutParams(-2, -2));
         action.setVisibility(GONE);
 
-        // 3. Optical Telemetry & Status Strip (28dp)
-        LinearLayout meta = new LinearLayout(context);
-        meta.setPadding(dp(16), dp(4), dp(16), dp(2));
-        meta.setGravity(Gravity.CENTER_VERTICAL);
-        meta.setMinimumHeight(dp(28));
-        addView(meta, row(-2));
+        // 3. Embedded Top-Plate OLED Light & Telemetry Readout Window
+        metaStrip = new LinearLayout(context);
+        metaStrip.setPadding(dp(9), dp(3), dp(11), dp(3));
+        metaStrip.setGravity(Gravity.CENTER_VERTICAL);
+        metaStrip.setMinimumHeight(dp(26));
+        metaStrip.setBackground(rounded(0xff0f0e0d, 10, 0xff26221e));
+        LayoutParams metaLp = row(-2);
+        metaLp.setMargins(dp(8), dp(2), dp(8), dp(3));
+        addView(metaStrip, metaLp);
+
+        liveLightBadge = new LiveLightBadge(context);
+        LayoutParams lightLp = new LayoutParams(dp(38), dp(16));
+        lightLp.setMarginEnd(dp(8));
+        metaStrip.addView(liveLightBadge, lightLp);
 
         telemetry = label("", 11, MUTED);
         telemetry.setFontFeatureSettings("tnum");
         telemetry.setMaxLines(1);
-        meta.addView(telemetry, new LayoutParams(-2, -2));
+        metaStrip.addView(telemetry, new LayoutParams(-2, -2));
 
         evBadge = pill("", 10, ACCENT, ACCENT_PILL, ACCENT);
         evBadge.setVisibility(GONE);
         LayoutParams evBadgeLp = new LayoutParams(-2, -2);
         evBadgeLp.setMarginEnd(dp(8));
-        meta.addView(evBadge, evBadgeLp);
+        metaStrip.addView(evBadge, evBadgeLp);
 
         status = label("启动中", 11, MUTED);
+        status.setFontFeatureSettings("tnum");
         status.setGravity(Gravity.START);
         status.setMaxLines(1);
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        meta.addView(status, stretch());
+        metaStrip.addView(status, stretch());
 
         dimensions = label("", 11, MUTED);
         dimensions.setFontFeatureSettings("tnum");
         dimensions.setPaddingRelative(dp(8), 0, 0, 0);
-        meta.addView(dimensions, new LayoutParams(-2, -2));
+        metaStrip.addView(dimensions, new LayoutParams(-2, -2));
 
-        // 4. Contextual Expandable Control Tray
+        // 4. Sculpted 3D Dark Gunmetal Titanium + Vulcanite Handgrip Deck
+        deck = new LinearLayout(context);
+        deck.setOrientation(VERTICAL);
+        deck.setPadding(0, dp(10), 0, dp(8));
+        addView(deck, row(-2));
+
+        // 4a. Contextual 3D Control Tray
         FrameLayout trayHost = new FrameLayout(context);
         LayoutParams trayLp = row(-2);
-        trayLp.setMargins(dp(12), dp(4), dp(12), dp(6));
-        addView(trayHost, trayLp);
+        trayLp.setMargins(dp(14), dp(2), dp(14), dp(6));
+        deck.addView(trayHost, trayLp);
 
-        // 4a. Default Lens + EV/WB Pro Chips Row
+        // Default Clean Optical Zoom Stops + EV/WB Pro Chips Row
         lensRow = new LinearLayout(context);
         lensRow.setOrientation(HORIZONTAL);
         lensRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -221,9 +278,8 @@ final class CameraScreen extends LinearLayout {
 
         FrameLayout lensCenter = new FrameLayout(context);
         lensRow.addView(lensCenter, new LayoutParams(0, -2, 1));
-        lensBar = new LensRail(context);
-        lensBar.setPadding(dp(4), dp(4), dp(4), dp(4));
-        lensBar.setBackground(rounded(PANEL, 22, LINE));
+        lensBar = new LensRail(context, true);
+        lensBar.setPadding(dp(4), dp(3), dp(4), dp(3));
         lensBar.setVisibility(GONE);
         lensCenter.addView(lensBar, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
@@ -231,27 +287,67 @@ final class CameraScreen extends LinearLayout {
         wbChip.setContentDescription("调节画面冷暖色调");
         lensRow.addView(wbChip, new LayoutParams(dp(56), dp(38)));
 
-        // 4b. Look / Filter Drawer
+        // Continuous Optical Focal-Length Zoom Ruler Drawer
+        zoomTray = new LinearLayout(context);
+        zoomTray.setOrientation(VERTICAL);
+        zoomTray.setBackground(rounded(0xff131210, 18, 0xff322d27));
+        zoomTray.setPadding(dp(12), dp(8), dp(12), dp(8));
+        zoomTray.setVisibility(GONE);
+        trayHost.addView(zoomTray, new FrameLayout.LayoutParams(-1, -2));
+
+        LinearLayout zoomHead = new LinearLayout(context);
+        zoomHead.setGravity(Gravity.CENTER_VERTICAL);
+        zoomTray.addView(zoomHead, row(-2));
+        zoomHead.addView(label("连续变焦", 12, MUTED), new LayoutParams(-2, -2));
+        zoomReadout = label("23mm · 1.0×", 12, ACCENT);
+        zoomReadout.setFontFeatureSettings("tnum");
+        zoomReadout.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        zoomReadout.setPaddingRelative(dp(8), 0, 0, 0);
+        zoomHead.addView(zoomReadout, stretch());
+        zoomResetBtn = pill("1× 还原", 11, INK, ELEVATED, LINE);
+        zoomHead.addView(zoomResetBtn, pillLp(6));
+        zoomCloseBtn = pill("收起", 11, BG, ACCENT, 0);
+        zoomHead.addView(zoomCloseBtn, new LayoutParams(-2, -2));
+
+        zoomRuler = new ZoomRulerView(context);
+        LayoutParams zoomLp = new LayoutParams(-1, dp(48));
+        zoomLp.topMargin = dp(4);
+        zoomTray.addView(zoomRuler, zoomLp);
+
+        // Optical Tone-Curve Signature Carousel + Press-Hold Split Comparison
         filterTray = new LinearLayout(context);
         filterTray.setOrientation(VERTICAL);
         filterTray.setGravity(Gravity.CENTER_HORIZONTAL);
         filterTray.setVisibility(GONE);
         trayHost.addView(filterTray, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
+        LinearLayout filterHead = new LinearLayout(context);
+        filterHead.setGravity(Gravity.CENTER_VERTICAL);
+        filterHead.setPadding(dp(4), 0, dp(4), dp(5));
+        filterTray.addView(filterHead, row(-2));
+
         filterDesc = label("", 11, MUTED);
-        filterDesc.setGravity(Gravity.CENTER);
-        filterDesc.setPadding(dp(8), 0, dp(8), dp(6));
-        filterTray.addView(filterDesc, row(-2));
+        filterDesc.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        filterDesc.setMaxLines(1);
+        filterDesc.setEllipsize(TextUtils.TruncateAt.END);
+        filterHead.addView(filterDesc, stretch());
 
-        filterBar = new LensRail(context);
-        filterBar.setPadding(dp(4), dp(4), dp(4), dp(4));
-        filterBar.setBackground(rounded(PANEL, 22, LINE));
-        filterTray.addView(filterBar, new LayoutParams(-2, -2));
+        filterCompareBtn = pill("按住对比原彩", 10, INK, ELEVATED, LINE);
+        filterCompareBtn.setContentDescription("按住对比原彩与当前风格效果");
+        filterCompareBtn.setVisibility(GONE);
+        LayoutParams cmpLp = new LayoutParams(-2, -2);
+        cmpLp.setMarginStart(dp(8));
+        filterHead.addView(filterCompareBtn, cmpLp);
 
-        // 4c. EV Dial Drawer
+        filterBar = new LensRail(context, false);
+        filterBar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        filterBar.setBackground(rounded(0xff121110, 16, 0xff2b2824));
+        filterTray.addView(filterBar, new LayoutParams(-1, -2));
+
+        // EV Analog Instrument Drawer
         evTray = new LinearLayout(context);
         evTray.setOrientation(VERTICAL);
-        evTray.setBackground(rounded(PANEL, 18, LINE));
+        evTray.setBackground(rounded(0xff141312, 18, 0xff39342e));
         evTray.setPadding(dp(12), dp(8), dp(12), dp(8));
         evTray.setVisibility(GONE);
         trayHost.addView(evTray, new FrameLayout.LayoutParams(-1, -2));
@@ -259,7 +355,7 @@ final class CameraScreen extends LinearLayout {
         LinearLayout evHead = new LinearLayout(context);
         evHead.setGravity(Gravity.CENTER_VERTICAL);
         evTray.addView(evHead, row(-2));
-        evHead.addView(label("画面亮度", 12, MUTED), new LayoutParams(-2, -2));
+        evHead.addView(label("曝光表", 12, MUTED), new LayoutParams(-2, -2));
         evReadout = label("标准", 12, ACCENT);
         evReadout.setFontFeatureSettings("tnum");
         evReadout.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -271,7 +367,7 @@ final class CameraScreen extends LinearLayout {
         evHead.addView(evCloseBtn, new LayoutParams(-2, -2));
 
         evWheel = new DialWheel(context, -2.0f, 2.0f, 0.1f, 0f, false);
-        LayoutParams wheelLp = new LayoutParams(-1, dp(40));
+        LayoutParams wheelLp = new LayoutParams(-1, dp(48));
         wheelLp.topMargin = dp(4);
         evTray.addView(evWheel, wheelLp);
 
@@ -280,16 +376,16 @@ final class CameraScreen extends LinearLayout {
         LayoutParams evHintsLp = row(-2);
         evHintsLp.topMargin = dp(2);
         evTray.addView(evHints, evHintsLp);
-        evHints.addView(label("← 更暗", 10, MUTED), new LayoutParams(-2, -2));
-        TextView evHintMid = label("左右滑动调明暗，也可在画面上下滑", 10, MUTED);
+        evHints.addView(label("← 压暗", 10, MUTED), new LayoutParams(-2, -2));
+        TextView evHintMid = label("拨动转盘调曝光 · 也可在画面上下滑", 10, MUTED);
         evHintMid.setGravity(Gravity.CENTER);
         evHints.addView(evHintMid, stretch());
-        evHints.addView(label("更亮 →", 10, MUTED), new LayoutParams(-2, -2));
+        evHints.addView(label("提亮 →", 10, MUTED), new LayoutParams(-2, -2));
 
-        // 4d. WB Dial Drawer
+        // WB Luminous Kelvin Prism Drawer
         wbTray = new LinearLayout(context);
         wbTray.setOrientation(VERTICAL);
-        wbTray.setBackground(rounded(PANEL, 18, LINE));
+        wbTray.setBackground(rounded(0xff141312, 18, 0xff39342e));
         wbTray.setPadding(dp(12), dp(8), dp(12), dp(8));
         wbTray.setVisibility(GONE);
         trayHost.addView(wbTray, new FrameLayout.LayoutParams(-1, -2));
@@ -309,7 +405,7 @@ final class CameraScreen extends LinearLayout {
         wbHead.addView(wbCloseBtn, new LayoutParams(-2, -2));
 
         wbWheel = new DialWheel(context, 2800f, 8000f, 100f, 5500f, true);
-        LayoutParams wbWheelLp = new LayoutParams(-1, dp(40));
+        LayoutParams wbWheelLp = new LayoutParams(-1, dp(48));
         wbWheelLp.topMargin = dp(4);
         wbTray.addView(wbWheel, wbWheelLp);
 
@@ -318,65 +414,177 @@ final class CameraScreen extends LinearLayout {
         LayoutParams wbHintsLp = row(-2);
         wbHintsLp.topMargin = dp(2);
         wbTray.addView(wbHints, wbHintsLp);
-        wbHints.addView(label("← 偏冷去黄", 10, MUTED), new LayoutParams(-2, -2));
-        TextView wbHintMid = label("滑动刻度调整冷暖", 10, MUTED);
+        wbHints.addView(label("← 清冷去黄", 10, MUTED), new LayoutParams(-2, -2));
+        TextView wbHintMid = label("滑动光学色温棱镜", 10, MUTED);
         wbHintMid.setGravity(Gravity.CENTER);
         wbHints.addView(wbHintMid, stretch());
-        wbHints.addView(label("偏暖柔和 →", 10, MUTED), new LayoutParams(-2, -2));
+        wbHints.addView(label("暖调氛围 →", 10, MUTED), new LayoutParams(-2, -2));
 
-        // 5. Primary Shutter Deck
+        // 5. Asymmetric 3D Primary Shutter & Film-Back Ejection Deck
         FrameLayout controls = new FrameLayout(context);
-        controls.setPadding(dp(28), dp(4), dp(28), dp(12));
-        addView(controls, row(-2));
+        controls.setPadding(dp(22), dp(2), dp(22), dp(6));
+        deck.addView(controls, row(-2));
 
+        // Left: 3D Film-Back Ejection Magazine + Tilted Physical Print
         LinearLayout galleryWrap = column();
-        controls.addView(galleryWrap, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
+        controls.addView(galleryWrap, new FrameLayout.LayoutParams(dp(64), -2, Gravity.START | Gravity.CENTER_VERTICAL));
         gallery = new FrameLayout(context);
-        gallery.setBackground(rounded(PANEL, 13, LINE));
-        gallery.setForeground(ripple(13));
-        gallery.setClipToOutline(true);
-        galleryWrap.addView(gallery, square(46));
+        gallery.setClipChildren(false);
+        galleryWrap.addView(gallery, new LayoutParams(dp(64), dp(70)));
+
+        printCard = new FrameLayout(context);
+        printCard.setBackground(rounded(0xfff4f1ea, 4, 0xff2b2722));
+        int cardPad = dp(2.5f);
+        printCard.setPadding(cardPad, cardPad, cardPad, dp(5));
+        printCard.setRotation(-3.5f);
+        printCard.setElevation(dp(4));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(dp(48), dp(52), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        cardLp.bottomMargin = dp(4);
+        gallery.addView(printCard, cardLp);
+
+        FrameLayout printInner = new FrameLayout(context);
+        printInner.setBackgroundColor(FINDER);
+        printInner.setClipToOutline(true);
+        printCard.addView(printInner, new FrameLayout.LayoutParams(-1, -1));
+
         galleryMark = new Mark(context, Mark.GALLERY);
-        gallery.addView(galleryMark, new FrameLayout.LayoutParams(-1, -1));
+        printInner.addView(galleryMark, new FrameLayout.LayoutParams(-1, -1));
         thumbnail = new ImageView(context);
         thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
         thumbnail.setVisibility(GONE);
-        gallery.addView(thumbnail, new FrameLayout.LayoutParams(-1, -1));
-        galleryRing = new GalleryRing(context);
-        galleryRing.setVisibility(GONE);
-        gallery.addView(galleryRing, new FrameLayout.LayoutParams(-1, -1));
+        printInner.addView(thumbnail, new FrameLayout.LayoutParams(-1, -1));
+        darkroomWell = new DarkroomWellView(context);
+        darkroomWell.setVisibility(GONE);
+        printInner.addView(darkroomWell, new FrameLayout.LayoutParams(-1, -1));
+
+        // 3D Blender titanium film-magazine overhang lip sitting ABOVE the emerging print
+        Bitmap slotBmp = OpticalMaterials.filmSlot(context);
+        if (slotBmp != null) {
+            ImageView slotLip = new ImageView(context);
+            slotLip.setImageBitmap(slotBmp);
+            slotLip.setScaleType(ImageView.ScaleType.FIT_XY);
+            slotLip.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            gallery.addView(slotLip, new FrameLayout.LayoutParams(dp(64), dp(25), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        }
+        safelightJewel = new SafelightJewel(context);
+        FrameLayout.LayoutParams jewelLp = new FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP | Gravity.END);
+        jewelLp.topMargin = dp(4);
+        jewelLp.rightMargin = dp(6);
+        gallery.addView(safelightJewel, jewelLp);
+
         gallery.setContentDescription("查看本色相册");
-        gallery.setTooltipText("本色相册");
+        gallery.setTooltipText("暗房与相册");
         gallery.setFocusable(true);
-        TextView galleryCaption = label("相册", 10, MUTED);
+        TextView galleryCaption = label("底片盒", 10, MUTED);
         galleryCaption.setOnClickListener(v -> gallery.performClick());
         LayoutParams capLp = new LayoutParams(-2, -2);
-        capLp.topMargin = dp(3);
+        capLp.topMargin = dp(1);
         galleryWrap.addView(galleryCaption, capLp);
 
-        shutter = new Mark(context, Mark.SHUTTER);
-        controls.addView(shutter, squareAt(76, Gravity.CENTER));
+        // Center: 86dp 3D Perspective Plunging Shutter Assembly
+        shutter = new ShutterButton(context);
+        controls.addView(shutter, squareAt(86, Gravity.CENTER));
         shutter.setFocusable(true);
-        shutter.setForeground(ripple(40));
+        shutter.setClickable(true);
         shutter.setContentDescription("拍照");
 
+        // Right: Sculpted Optical Look Selector Button (symmetric 64dp column)
         LinearLayout filterWrap = column();
-        controls.addView(filterWrap, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
+        controls.addView(filterWrap, new FrameLayout.LayoutParams(dp(64), -2, Gravity.END | Gravity.CENTER_VERTICAL));
         filterButton = new Mark(context, Mark.FILTER);
         StateListDrawable filterBackground = new StateListDrawable();
-        filterBackground.addState(new int[]{android.R.attr.state_selected}, rounded(ACCENT_PILL, 13, ACCENT));
-        filterBackground.addState(new int[0], rounded(PANEL, 13, LINE));
+        filterBackground.addState(new int[]{android.R.attr.state_selected}, rounded(ACCENT_PILL, 30, ACCENT));
+        filterBackground.addState(new int[0], rounded(0xff161513, 30, 0xff322d27));
         filterButton.setBackground(filterBackground);
-        filterButton.setForeground(ripple(13));
-        filterWrap.addView(filterButton, square(46));
+        filterButton.setForeground(ripple(30));
+        filterWrap.addView(filterButton, square(60));
         filterButton.setFocusable(true);
         filterCaption = label("风格", 10, MUTED);
         filterCaption.setOnClickListener(v -> filterButton.performClick());
         LayoutParams fCapLp = new LayoutParams(-2, -2);
-        fCapLp.topMargin = dp(3);
+        fCapLp.topMargin = dp(4);
         filterWrap.addView(filterCaption, fCapLp);
 
+        setTitaniumChassis(true);
         setProInfoVisible(false);
+    }
+
+    void setTitaniumChassis(boolean titanium) {
+        this.titaniumChassis = titanium;
+        setBackgroundColor(titanium ? TITANIUM_BG : BG);
+        header.setBackground(OpticalMaterials.topPlateDrawable(getContext(), titanium));
+        stageFrame.setBackgroundColor(titanium ? 0xff0b0a0a : BG);
+        deck.setBackground(OpticalMaterials.sculptedDeckDrawable(getContext(), titanium));
+        quickCapsule.setBackground(rounded(titanium ? 0xff0f0e0d : 0xff121213, 16,
+                titanium ? 0xff2b2722 : 0xff222120));
+        helpButton.setTintOverride(0xffddd7cd);
+        mode.setTintOverride(0xffddd7cd);
+        gridButton.setTintOverride(0xffddd7cd);
+        styleHeaderPill(modeBadge, true);
+        updateHeaderPillsForTheme();
+        finderFrame.invalidate();
+    }
+
+    private void updateHeaderPillsForTheme() {
+        styleHeaderPill(hdrToggle, hdrToggle.isSelected());
+        styleHeaderPill(dngToggle, dngToggle.isSelected());
+    }
+
+    private void styleHeaderPill(TextView pill, boolean active) {
+        if (pill == modeBadge) {
+            pill.setTextColor(INK);
+            pill.setBackground(rounded(titaniumChassis ? 0xff1e1c19 : 0xff19191b, 12, 0));
+        } else if (active) {
+            pill.setTextColor(ACCENT);
+            pill.setBackground(rounded(0x22e89b3c, 12, 0));
+        } else {
+            pill.setTextColor(0xff7e7870);
+            pill.setBackground(null);
+        }
+    }
+
+    private View headerDivider(Context context) {
+        View divider = new View(context);
+        divider.setBackgroundColor(0xff2c2823);
+        return divider;
+    }
+
+    private LayoutParams dividerLp() {
+        LayoutParams lp = new LayoutParams(Math.max(1, dp(0.75f)), dp(10));
+        lp.setMarginStart(dp(2));
+        lp.setMarginEnd(dp(2));
+        return lp;
+    }
+
+    void setTactileEngine(TactileEngine engine) {
+        this.tactile = engine;
+    }
+
+    void setDeviceTilt(float tx, float ty) {
+        if (Math.abs(tx - tiltX) < 0.05f && Math.abs(ty - tiltY) < 0.05f) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastTiltMs < 85) return;
+        lastTiltMs = now;
+        tiltX = tx;
+        tiltY = ty;
+        if (shutter.isShown()) shutter.invalidate();
+    }
+
+    void setSceneLight(int ambientColor, int[] swatches) {
+        sceneAmbientColor = ambientColor;
+        shutter.invalidate();
+        liveLightBadge.setSwatches(swatches);
+    }
+
+    void startDarkroomDevelop(Bitmap latentPreview) {
+        if (latentPreview == null) return;
+        darkroomWell.setLatent(latentPreview);
+        safelightJewel.setActive(true);
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            printCard.animate().cancel();
+            printCard.setTranslationY(-dp(26));
+            printCard.animate().translationY(0f).setDuration(420).setInterpolator(EASE_OUT).start();
+        }
     }
 
     private Mark headerButton(LinearLayout tools, int kind, int insetDp, String description, String tooltip) {
@@ -394,10 +602,10 @@ final class CameraScreen extends LinearLayout {
     private TextView pill(String text, int sp, int color, int bg, int stroke) {
         TextView view = label(text, sp, color);
         view.setGravity(Gravity.CENTER);
-        view.setPadding(dp(8), dp(5), dp(8), dp(5));
-        view.setMinHeight(dp(26));
-        view.setBackground(rounded(bg, 13, stroke));
-        view.setForeground(ripple(13));
+        view.setPadding(dp(8), dp(4), dp(8), dp(4));
+        view.setMinHeight(dp(24));
+        if (bg != 0 || stroke != 0) view.setBackground(rounded(bg, 12, stroke));
+        view.setForeground(ripple(12));
         view.setFocusable(true);
         return view;
     }
@@ -429,25 +637,30 @@ final class CameraScreen extends LinearLayout {
         boolean active = available && checked;
         boolean enabled = available && controlsEnabled;
         if (pill.isSelected() != active) {
-            pill.setTextColor(active ? ACCENT : MUTED);
-            pill.setBackground(rounded(active ? ACCENT_PILL : PANEL, 13, active ? ACCENT : LINE));
+            pill.setSelected(active);
+            styleHeaderPill(pill, active);
         }
-        pill.setSelected(active);
         pill.setEnabled(enabled);
-        pill.setAlpha(enabled ? 1f : .55f);
+        pill.setAlpha(enabled ? 1f : .48f);
         pill.setStateDescription(!available ? "当前拍摄模式下不可用" : active ? "已开启" : "已关闭");
     }
 
     void setProInfoVisible(boolean visible) {
         proInfoVisible = visible;
         telemetry.setVisibility(visible ? VISIBLE : GONE);
-        dimensions.setVisibility(visible && activeTray == TRAY_LENS ? VISIBLE : GONE);
         LayoutParams lp = (LayoutParams) evBadge.getLayoutParams();
         lp.setMarginStart(visible ? dp(6) : 0);
         lp.setMarginEnd(visible ? 0 : dp(8));
         evBadge.setLayoutParams(lp);
         status.setGravity(visible ? Gravity.END : Gravity.START);
         status.setPaddingRelative(visible ? dp(8) : 0, 0, 0, 0);
+        refreshMetaVisibility();
+    }
+
+    void refreshMetaVisibility() {
+        boolean hasStatus = !TextUtils.isEmpty(status.getText());
+        status.setVisibility(proInfoVisible && !hasStatus ? GONE : VISIBLE);
+        dimensions.setVisibility(proInfoVisible && activeTray == TRAY_LENS && !hasStatus ? VISIBLE : GONE);
     }
 
     void updateProChips(float userEv, float manualKelvin) {
@@ -466,27 +679,39 @@ final class CameraScreen extends LinearLayout {
         wbChip.setBackground(rounded(wbActive ? ACCENT_PILL : PANEL, 19, wbActive ? ACCENT : LINE));
     }
 
+    String poeticLightMood() {
+        if (liveKelvin <= 0) return "轻点对焦 · 长按锁光";
+        if (liveKelvin < 3500) return "暖灯夜色 · " + liveKelvin + "K";
+        if (liveKelvin < 4600) return "室内柔暖 · " + liveKelvin + "K";
+        if (liveKelvin <= 5900) return "自然光色 · " + liveKelvin + "K";
+        return "清冷暮蓝 · " + liveKelvin + "K";
+    }
+
     void updateTelemetry(CameraInput.Telemetry t, boolean highlightProtect, float userEv) {
         if (t == null) {
-            telemetry.setText("");
+            if (proInfoVisible) telemetry.setText("");
+            liveKelvin = 0;
         } else {
-            StringBuilder sb = new StringBuilder();
-            if (t.aperture > 0) sb.append(String.format(Locale.ROOT, "f/%.2f", t.aperture));
-            if (t.exposureNs > 0) {
-                if (sb.length() > 0) sb.append(" · ");
-                double sec = t.exposureNs * 1e-9;
-                if (sec >= 0.5) sb.append(String.format(Locale.ROOT, "%.1fs", sec));
-                else sb.append("1/").append(Math.max(1, Math.round(1.0 / sec))).append("s");
+            liveKelvin = t.kelvin;
+            if (proInfoVisible) {
+                StringBuilder sb = new StringBuilder();
+                if (t.aperture > 0) sb.append(String.format(Locale.ROOT, "f/%.2f", t.aperture));
+                if (t.exposureNs > 0) {
+                    if (sb.length() > 0) sb.append(" · ");
+                    double sec = t.exposureNs * 1e-9;
+                    if (sec >= 0.5) sb.append(String.format(Locale.ROOT, "%.1fs", sec));
+                    else sb.append("1/").append(Math.max(1, Math.round(1.0 / sec))).append("s");
+                }
+                if (t.iso > 0) {
+                    if (sb.length() > 0) sb.append(" · ");
+                    sb.append("ISO ").append(t.iso);
+                }
+                if (t.kelvin > 0) {
+                    if (sb.length() > 0) sb.append(" · ");
+                    sb.append(t.kelvin).append("K");
+                }
+                telemetry.setText(sb.toString());
             }
-            if (t.iso > 0) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append("ISO ").append(t.iso);
-            }
-            if (t.kelvin > 0) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append(t.kelvin).append("K");
-            }
-            telemetry.setText(sb.toString());
         }
 
         if (Math.abs(userEv) >= 0.05f) {
@@ -503,15 +728,24 @@ final class CameraScreen extends LinearLayout {
     void setFilterOptions(PhotoFilter selected, Consumer<PhotoFilter> onSelect) {
         filterBar.removeAllViews();
         for (PhotoFilter option : PhotoFilter.values()) {
-            TextView choice = label(option.label, 13, INK);
-            choice.setGravity(Gravity.CENTER);
-            choice.setMinHeight(dp(40));
-            choice.setPadding(dp(4), dp(4), dp(4), dp(4));
+            OpticalFilterChip choice = new OpticalFilterChip(getContext(), option);
+            choice.setText(option.label);
+            choice.setTextSize(11);
+            choice.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            choice.setTextColor(INK);
+            choice.setIncludeFontPadding(false);
+            choice.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            choice.setMinHeight(dp(70));
+            choice.setPadding(dp(2), dp(49), dp(2), dp(5));
             choice.setFocusable(true);
+            choice.setClickable(true);
             choice.setContentDescription(option.label + "，" + option.description);
-            choice.setBackground(ripple(18));
+            choice.setBackground(ripple(12));
             filterBar.addView(choice, stretch());
-            choice.setOnClickListener(v -> onSelect.accept(option));
+            choice.setOnClickListener(v -> {
+                if (tactile != null) tactile.filterSnap(v);
+                onSelect.accept(option);
+            });
         }
         updateFilter(selected);
     }
@@ -520,30 +754,60 @@ final class CameraScreen extends LinearLayout {
         String name = getResources().getString(R.string.current_filter, selected.label);
         filterButton.setContentDescription(name);
         filterButton.setTooltipText(name);
+        filterButton.setFilterIcon(selected);
         filterButton.setActivated(selected != PhotoFilter.ORIGINAL);
         filterButton.invalidate();
         filterCaption.setText(selected == PhotoFilter.ORIGINAL ? "风格" : selected.label);
         filterCaption.setTextColor(selected == PhotoFilter.ORIGINAL ? MUTED : ACCENT);
         filterDesc.setText(selected.description);
+        filterCompareBtn.setVisibility(selected != PhotoFilter.ORIGINAL ? VISIBLE : GONE);
         for (int i = 0; i < filterBar.getChildCount(); i++) {
-            TextView choice = (TextView) filterBar.getChildAt(i);
+            OpticalFilterChip choice = (OpticalFilterChip) filterBar.getChildAt(i);
             boolean active = i == selected.ordinal();
             choice.setSelected(active);
             choice.setTextColor(active ? ACCENT : INK);
+            choice.animateLift(active);
             if (active) filterBar.select(i);
         }
     }
 
     void showTray(int tray) {
+        removeCallbacks(collapseZoomTask);
         activeTray = tray;
-        lensRow.setVisibility(tray == TRAY_LENS ? VISIBLE : GONE);
-        lensBar.setVisibility(tray == TRAY_LENS && hasLenses ? VISIBLE : GONE);
+        lensRow.setVisibility(tray == TRAY_LENS ? VISIBLE : (tray == TRAY_ZOOM ? INVISIBLE : GONE));
+        lensBar.setVisibility(hasLenses ? (tray == TRAY_LENS ? VISIBLE : (tray == TRAY_ZOOM ? INVISIBLE : GONE)) : GONE);
+        zoomTray.setVisibility(tray == TRAY_ZOOM ? VISIBLE : GONE);
         filterTray.setVisibility(tray == TRAY_FILTER ? VISIBLE : GONE);
         evTray.setVisibility(tray == TRAY_EV ? VISIBLE : GONE);
         wbTray.setVisibility(tray == TRAY_WB ? VISIBLE : GONE);
-        dimensions.setVisibility(proInfoVisible && tray == TRAY_LENS ? VISIBLE : GONE);
+        refreshMetaVisibility();
         filterButton.setSelected(tray == TRAY_FILTER);
         filterButton.invalidate();
+    }
+
+    void scheduleZoomAutoCollapse() {
+        removeCallbacks(collapseZoomTask);
+        postDelayed(collapseZoomTask, 1500);
+    }
+
+    void cancelZoomAutoCollapse() {
+        removeCallbacks(collapseZoomTask);
+    }
+
+    void updateZoomReadout(float zoomFactor, int eqMm, boolean showOverlayBadge) {
+        liveZoomFactor = zoomFactor;
+        liveZoomMm = eqMm;
+        String text = String.format(Locale.ROOT, "%dmm · %.1f×", Math.max(1, eqMm), zoomFactor);
+        zoomReadout.setText(text);
+        if (showOverlayBadge) {
+            overlay.showZoomBadge(text);
+        }
+    }
+
+    void openContinuousZoom(float currentFactor, int currentMm) {
+        updateZoomReadout(currentFactor, currentMm, false);
+        zoomRuler.setValue(currentFactor);
+        showTray(TRAY_ZOOM);
     }
 
     void showFilters(boolean open) {
@@ -577,8 +841,7 @@ final class CameraScreen extends LinearLayout {
     void coverFinder() {
         curtain.animate().cancel();
         curtain.setAlpha(1f);
-        exposureBlink.animate().cancel();
-        exposureBlink.setAlpha(0f);
+        exposureBlink.cancel();
     }
 
     void revealFinder() {
@@ -592,20 +855,52 @@ final class CameraScreen extends LinearLayout {
 
     void shutterFeedback() {
         if (!ValueAnimator.areAnimatorsEnabled()) return;
-        shutter.animate().cancel();
-        shutter.setScaleX(.9f);
-        shutter.setScaleY(.9f);
-        shutter.animate().scaleX(1).scaleY(1).setDuration(180).setInterpolator(EASE_OUT).start();
-        exposureBlink.animate().cancel();
-        exposureBlink.setAlpha(.26f);
-        exposureBlink.animate().alpha(0).setDuration(170).setInterpolator(EASE_OUT).start();
+        shutter.triggerReleaseAnim();
+        exposureBlink.play();
     }
 
     interface LensSelection { void select(CameraInput.Lens lens); }
 
+    private int resolveMainLensMm(java.util.List<CameraInput.Lens> lenses) {
+        for (CameraInput.Lens l : lenses) {
+            if ("主摄".equals(l.label) && l.equivalentMm > 0) return l.equivalentMm;
+        }
+        return !lenses.isEmpty() && lenses.get(0).equivalentMm > 0 ? lenses.get(0).equivalentMm : 23;
+    }
+
+    private static String formatZoomBadge(float factor) {
+        if (Math.abs(factor - Math.round(factor)) < 0.04f) {
+            return Math.round(factor) + "×";
+        }
+        return String.format(Locale.ROOT, "%.1f×", factor);
+    }
+
+    private void applyLensButtonLabel(TextView button, float factor, int eqMm, boolean active) {
+        SpannableStringBuilder lensText = new SpannableStringBuilder(formatZoomBadge(factor));
+        if (eqMm > 0) {
+            int subStart = lensText.length();
+            lensText.append('\n').append(Integer.toString(eqMm)).append("mm");
+            lensText.setSpan(new AbsoluteSizeSpan(9, true), subStart, lensText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            lensText.setSpan(new ForegroundColorSpan(active ? ACCENT : MUTED), subStart, lensText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        button.setText(lensText);
+    }
+
+    void updateActiveLensZoomLabel(String selectedId, float zoomFactor, int eqMm) {
+        for (int i = 0; i < lensBar.getChildCount(); i++) {
+            View v = lensBar.getChildAt(i);
+            if (v instanceof TextView && selectedId != null && selectedId.equals(v.getTag())) {
+                applyLensButtonLabel((TextView) v, zoomFactor, eqMm, true);
+                break;
+            }
+        }
+    }
+
     void setLenses(java.util.List<CameraInput.Lens> lenses, String selected, LensSelection selection) {
         hasLenses = lenses.size() > 1;
         lensBar.setVisibility(hasLenses && activeTray == TRAY_LENS ? VISIBLE : GONE);
+        int mainMm = resolveMainLensMm(lenses);
+        zoomRuler.configure(lenses, mainMm);
         boolean reuse = lensBar.getChildCount() == lenses.size();
         for (int i = 0; reuse && i < lenses.size(); i++) {
             reuse = lenses.get(i).id.equals(lensBar.getChildAt(i).getTag());
@@ -626,25 +921,24 @@ final class CameraScreen extends LinearLayout {
                 button.setPadding(dp(2), dp(4), dp(2), dp(4));
                 button.setFocusable(true);
                 button.setTag(lens.id);
-                button.setBackground(ripple(18));
+                button.setBackground(ripple(16));
                 lensBar.addView(button, stretch());
             }
+            float baseFactor = (lens.equivalentMm > 0 && mainMm > 0)
+                    ? (float) lens.equivalentMm / mainMm : 1f;
             String focal = lens.equivalentMm > 0 ? lens.equivalentMm + " mm" : "";
-            button.setContentDescription(lens.label + " " + (focal.isEmpty() ? "" : "约 " + focal));
+            button.setContentDescription(lens.label + " " + formatZoomBadge(baseFactor)
+                    + (focal.isEmpty() ? "" : " · 约 " + focal));
             int index = i;
             button.setOnClickListener(v -> {
+                if (tactile != null) tactile.dialTick(v);
                 lensBar.select(index);
                 selection.select(lens);
             });
             boolean active = lens.id.equals(selected);
-            SpannableStringBuilder lensText = new SpannableStringBuilder(lens.label);
-            if (lens.equivalentMm > 0) {
-                int subStart = lensText.length();
-                lensText.append('\n').append(Integer.toString(lens.equivalentMm)).append("mm");
-                lensText.setSpan(new AbsoluteSizeSpan(9, true), subStart, lensText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                lensText.setSpan(new ForegroundColorSpan(active ? ACCENT : MUTED), subStart, lensText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-            button.setText(lensText);
+            float shownFactor = (active && liveZoomMm > 0) ? liveZoomFactor : baseFactor;
+            int shownMm = (active && liveZoomMm > 0) ? liveZoomMm : lens.equivalentMm;
+            applyLensButtonLabel(button, shownFactor, shownMm, active);
             button.setSelected(active);
             button.setTextColor(active ? ACCENT : INK);
             if (active) lensBar.select(i);
@@ -672,6 +966,7 @@ final class CameraScreen extends LinearLayout {
         modeBadge.setEnabled(ready && !busy);
         evChip.setEnabled(ready && !busy);
         wbChip.setEnabled(ready && !busy);
+        zoomRuler.setEnabled(ready && !busy);
         for (LensRail bar : new LensRail[]{lensBar, filterBar}) {
             bar.setAlpha(busy ? .55f : 1f);
             for (int i = 0; i < bar.getChildCount(); i++) bar.getChildAt(i).setEnabled(!busy);
@@ -684,22 +979,27 @@ final class CameraScreen extends LinearLayout {
         thumbnail.setImageBitmap(image);
         thumbnail.setVisibility(galleryHasPhoto ? VISIBLE : GONE);
         galleryMark.setVisibility(galleryHasPhoto ? GONE : VISIBLE);
+        if (!galleryProcessing) {
+            darkroomWell.clearLatent();
+            safelightJewel.setActive(false);
+        }
         updateGalleryInteractiveState();
         thumbnail.setAlpha(1f);
         thumbnail.setScaleX(1f);
         thumbnail.setScaleY(1f);
         if (galleryHasPhoto && animate && ValueAnimator.areAnimatorsEnabled()) {
-            thumbnail.setAlpha(.54f);
-            thumbnail.setScaleX(.90f);
-            thumbnail.setScaleY(.90f);
-            thumbnail.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(210).setInterpolator(EASE_OUT).start();
+            thumbnail.setAlpha(.45f);
+            thumbnail.setScaleX(.92f);
+            thumbnail.setScaleY(.92f);
+            thumbnail.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(EASE_OUT).start();
         }
     }
 
     void setGalleryProcessing(boolean processing) {
         if (galleryProcessing == processing) return;
         galleryProcessing = processing;
-        galleryRing.setActive(processing);
+        darkroomWell.setActive(processing);
+        safelightJewel.setActive(processing);
         updateGalleryInteractiveState();
     }
 
@@ -711,7 +1011,7 @@ final class CameraScreen extends LinearLayout {
     private void updateGalleryInteractiveState() {
         boolean interactive = galleryHasPhoto || galleryProcessing;
         gallery.setEnabled(interactive);
-        gallery.setAlpha(interactive ? 1f : 0.5f);
+        gallery.setAlpha(interactive ? 1f : 0.52f);
     }
 
     private LinearLayout column() {
@@ -739,7 +1039,7 @@ final class CameraScreen extends LinearLayout {
     }
 
     RippleDrawable ripple(int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(0x36e8a838), null, rounded(-1, radius, 0));
+        return new RippleDrawable(ColorStateList.valueOf(0x36e89b3c), null, rounded(-1, radius, 0));
     }
 
     int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -750,19 +1050,414 @@ final class CameraScreen extends LinearLayout {
         return new FrameLayout.LayoutParams(dp(size), dp(size), gravity);
     }
 
+    /** 6-frame Blender 3D angled plunging shutter release with AGSL scene-light relighting. */
+    final class ShutterButton extends View {
+        private final OpticalMaterials.ShutterRenderer renderer;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF arcBounds = new RectF();
+        private ValueAnimator sweepAnim, pressAnim;
+        private boolean captureActive;
+        private float sweepPhase, pressFraction;
+
+        ShutterButton(Context context) {
+            super(context);
+            renderer = new OpticalMaterials.ShutterRenderer(context);
+        }
+
+        @Override public CharSequence getAccessibilityClassName() {
+            return android.widget.Button.class.getName();
+        }
+
+        void setCaptureActive(boolean active) {
+            if (captureActive == active) return;
+            captureActive = active;
+            if (sweepAnim != null) {
+                sweepAnim.cancel();
+                sweepAnim = null;
+            }
+            if (active && ValueAnimator.areAnimatorsEnabled()) {
+                sweepAnim = ValueAnimator.ofFloat(0f, 360f);
+                sweepAnim.setDuration(900);
+                sweepAnim.setRepeatCount(ValueAnimator.INFINITE);
+                sweepAnim.setInterpolator(new LinearInterpolator());
+                sweepAnim.addUpdateListener(a -> {
+                    sweepPhase = (float) a.getAnimatedValue();
+                    invalidate();
+                });
+                sweepAnim.start();
+            } else {
+                invalidate();
+            }
+        }
+
+        void triggerReleaseAnim() {
+            if (!ValueAnimator.areAnimatorsEnabled()) return;
+            animate().cancel();
+            setScaleX(0.96f);
+            setScaleY(0.96f);
+            animate().scaleX(1f).scaleY(1f).setDuration(190).setInterpolator(EASE_OUT).start();
+        }
+
+        @Override public boolean performClick() {
+            return super.performClick();
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (!isEnabled()) return super.onTouchEvent(event);
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    animatePress(1f, 70);
+                    if (tactile != null) tactile.shutterHalfPress(this);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    animatePress(0f, 165);
+                    break;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        private void animatePress(float target, long durationMs) {
+            if (pressAnim != null) pressAnim.cancel();
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                pressFraction = target;
+                invalidate();
+                return;
+            }
+            pressAnim = ValueAnimator.ofFloat(pressFraction, target);
+            pressAnim.setDuration(durationMs);
+            pressAnim.setInterpolator(EASE_OUT);
+            pressAnim.addUpdateListener(a -> {
+                pressFraction = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            pressAnim.start();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (sweepAnim != null) {
+                sweepAnim.cancel();
+                sweepAnim = null;
+            }
+            if (pressAnim != null) {
+                pressAnim.cancel();
+                pressAnim = null;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            renderer.draw(canvas, w, h, tiltX, tiltY, sceneAmbientColor, pressFraction);
+            if (captureActive) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2.2f));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setColor(ACCENT);
+                float pad = dp(4);
+                arcBounds.set(pad, pad, w - pad, h - pad);
+                canvas.drawArc(arcBounds, sweepPhase, 105f, false, paint);
+            }
+        }
+    }
+
+    /** Subtle 3-drop live scene light indicator ("此刻的光"). */
+    private final class LiveLightBadge extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF box = new RectF();
+        private final int[] current = new int[]{0xff2a2826, 0xff706a62, 0xffd8c2a0};
+        private final int[] target = new int[]{0xff2a2826, 0xff706a62, 0xffd8c2a0};
+        private ValueAnimator blendAnim;
+
+        LiveLightBadge(Context context) { super(context); }
+
+        void setSwatches(int[] swatches) {
+            if (swatches == null || swatches.length < 3) return;
+            boolean changed = false;
+            for (int i = 0; i < 3; i++) {
+                if (target[i] != swatches[i]) {
+                    target[i] = swatches[i];
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                System.arraycopy(target, 0, current, 0, 3);
+                invalidate();
+                return;
+            }
+            final int[] start = current.clone();
+            if (blendAnim != null) blendAnim.cancel();
+            blendAnim = ValueAnimator.ofFloat(0f, 1f);
+            blendAnim.setDuration(320);
+            blendAnim.setInterpolator(EASE_OUT);
+            blendAnim.addUpdateListener(a -> {
+                float f = (float) a.getAnimatedValue();
+                for (int i = 0; i < 3; i++) current[i] = lerpColor(start[i], target[i], f);
+                invalidate();
+            });
+            blendAnim.start();
+        }
+
+        private int lerpColor(int a, int b, float t) {
+            int r = Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * t);
+            int g = Math.round(Color.green(a) + (Color.green(b) - Color.green(a)) * t);
+            int bl = Math.round(Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t);
+            return Color.rgb(r, g, bl);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (blendAnim != null) {
+                blendAnim.cancel();
+                blendAnim = null;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            box.set(0.5f, 0.5f, w - 0.5f, h - 0.5f);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff1b1917);
+            canvas.drawRoundRect(box, h * 0.5f, h * 0.5f, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, dp(0.75f)));
+            paint.setColor(0xff38332d);
+            canvas.drawRoundRect(box, h * 0.5f, h * 0.5f, paint);
+
+            float cy = h * 0.5f;
+            float r = dp(3.4f);
+            float spacing = (w - dp(12)) / 2f;
+            float x0 = dp(6);
+            for (int i = 0; i < 3; i++) {
+                float cx = x0 + i * spacing;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(current[i]);
+                canvas.drawCircle(cx, cy, r, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(0.6f)));
+                paint.setColor(0x44ffffff);
+                canvas.drawCircle(cx, cy, r, paint);
+            }
+        }
+    }
+
+    /** Optical tone-curve & color signature card chip that physically lifts when selected. */
+    private final class OpticalFilterChip extends TextView {
+        private final PhotoFilter option;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path curvePath = new Path();
+        private final RectF cardRect = new RectF();
+        private final RectF swatchRect = new RectF();
+        private final float[] nodes;
+        private final int curveColor;
+        private final int[] swatches;
+        private ValueAnimator liftAnim;
+        private float liftDp;
+
+        OpticalFilterChip(Context context, PhotoFilter option) {
+            super(context);
+            this.option = option;
+            switch (option) {
+                case MASTER -> {
+                    nodes = new float[]{0.02f, 0.17f, 0.50f, 0.85f, 0.98f};
+                    curveColor = 0xffe89b3c;
+                    swatches = new int[]{0xff21334d, 0xffd4873a, 0xfff5e0b8};
+                }
+                case SOFT -> {
+                    nodes = new float[]{0.06f, 0.30f, 0.57f, 0.77f, 0.93f};
+                    curveColor = 0xffe8ccb0;
+                    swatches = new int[]{0xff524b44, 0xffb8a797, 0xfff4ece0};
+                }
+                case DETAIL -> {
+                    nodes = new float[]{0.02f, 0.13f, 0.45f, 0.81f, 0.98f};
+                    curveColor = 0xff9ec2de;
+                    swatches = new int[]{0xff1b2126, 0xff70818e, 0xffece8df};
+                }
+                case MONO -> {
+                    nodes = new float[]{0.02f, 0.15f, 0.48f, 0.85f, 0.98f};
+                    curveColor = 0xfff4f1ea;
+                    swatches = new int[]{0xff181818, 0xff7d7d7d, 0xffefefef};
+                }
+                default -> {
+                    nodes = new float[]{0.04f, 0.27f, 0.50f, 0.73f, 0.96f};
+                    curveColor = 0xffddd7cd;
+                    swatches = new int[]{0xff34302b, 0xff8b7e6d, 0xffe6ded1};
+                }
+            }
+        }
+
+        void animateLift(boolean selected) {
+            float target = selected ? dp(3f) : 0f;
+            if (!isLaidOut() || !ValueAnimator.areAnimatorsEnabled()) {
+                liftDp = target;
+                invalidate();
+                return;
+            }
+            if (liftAnim != null) liftAnim.cancel();
+            liftAnim = ValueAnimator.ofFloat(liftDp, target);
+            liftAnim.setDuration(200);
+            liftAnim.setInterpolator(EASE_OUT);
+            liftAnim.addUpdateListener(a -> {
+                liftDp = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            liftAnim.start();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (liftAnim != null) {
+                liftAnim.cancel();
+                liftAnim = null;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            float cardW = Math.min(w - dp(6), dp(48));
+            float cardH = dp(38);
+            float left = (w - cardW) * 0.5f;
+            float top = dp(6) - liftDp;
+            cardRect.set(left, top, left + cardW, top + cardH);
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff181614);
+            canvas.drawRoundRect(cardRect, dp(8), dp(8), paint);
+
+            // Subtle darkroom 3x3 curve plate grid + reference neutral diagonal
+            float gx0 = left + dp(5), gx1 = left + cardW - dp(5);
+            float gy0 = top + dp(4.5f), gy1 = top + cardH - dp(10.5f);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, dp(0.6f)));
+            paint.setColor(0x1cf4f1ea);
+            for (int i = 1; i <= 2; i++) {
+                float lx = gx0 + (gx1 - gx0) * (i / 3f);
+                float ly = gy0 + (gy1 - gy0) * (i / 3f);
+                canvas.drawLine(lx, gy0, lx, gy1, paint);
+                canvas.drawLine(gx0, ly, gx1, ly, paint);
+            }
+            if (option != PhotoFilter.ORIGINAL) {
+                paint.setColor(0x28f4f1ea);
+                canvas.drawLine(gx0, gy1, gx1, gy0, paint);
+            }
+
+            // Smooth optical tone-response curve
+            curvePath.reset();
+            float stepW = (gx1 - gx0) / (nodes.length - 1);
+            float plotH = gy1 - gy0;
+            float prevX = gx0, prevY = gy1 - nodes[0] * plotH;
+            curvePath.moveTo(prevX, prevY);
+            for (int i = 1; i < nodes.length; i++) {
+                float x = gx0 + i * stepW;
+                float y = gy1 - nodes[i] * plotH;
+                float midX = (prevX + x) * 0.5f;
+                curvePath.cubicTo(midX, prevY, midX, y, x, y);
+                prevX = x;
+                prevY = y;
+            }
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(dp(1.75f));
+            paint.setColor(curveColor);
+            canvas.drawPath(curvePath, paint);
+
+            // 3-tone optical palette strip along card base
+            float swW = (cardW - dp(10)) / 3f;
+            float swTop = top + cardH - dp(7);
+            float swBot = top + cardH - dp(3.5f);
+            paint.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < 3; i++) {
+                swatchRect.set(left + dp(5) + i * swW + (i > 0 ? dp(1) : 0f),
+                        swTop, left + dp(5) + (i + 1) * swW - (i < 2 ? dp(1) : 0f), swBot);
+                paint.setColor(swatches[i]);
+                canvas.drawRoundRect(swatchRect, dp(1.5f), dp(1.5f), paint);
+            }
+
+            // Outer frame
+            paint.setStyle(Paint.Style.STROKE);
+            if (isSelected()) {
+                paint.setStrokeWidth(dp(1.5f));
+                paint.setColor(ACCENT);
+            } else {
+                paint.setStrokeWidth(Math.max(1f, dp(0.8f)));
+                paint.setColor(0xff322d27);
+            }
+            canvas.drawRoundRect(cardRect, dp(8), dp(8), paint);
+            super.onDraw(canvas);
+        }
+    }
+
+    /** Sleek Dark Titanium Optical Zoom & Filter Rail (supports horizontal slide into continuous zoom). */
     final class LensRail extends LinearLayout {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF bgRect = new RectF();
         private final RectF selection = new RectF();
+        private final boolean isZoomDock;
         private ValueAnimator animation;
         private float position = -1;
         private int selected = -1;
+        private float downX, downY;
+        private boolean draggingZoom;
+        private Consumer<Boolean> onDragState;
+        private Consumer<Float> onDragDelta;
 
-        LensRail(Context context) { super(context); }
+        LensRail(Context context, boolean isZoomDock) {
+            super(context);
+            this.isZoomDock = isZoomDock;
+        }
+
+        void setHorizontalSlideCallbacks(Consumer<Boolean> onDragState, Consumer<Float> onDragDelta) {
+            this.onDragState = onDragState;
+            this.onDragDelta = onDragDelta;
+        }
 
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
-            int perItem = getChildCount() > 3 ? 62 : 70;
-            int width = Math.min(MeasureSpec.getSize(widthSpec), dp(8 + perItem * getChildCount()));
+            int perItem = isZoomDock ? (getChildCount() > 3 ? 52 : 56) : 64;
+            int width = Math.min(MeasureSpec.getSize(widthSpec), dp(12 + perItem * getChildCount()));
             super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightSpec);
+        }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (!isZoomDock || !isEnabled()) return super.onInterceptTouchEvent(ev);
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = ev.getX();
+                    downY = ev.getY();
+                    draggingZoom = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = ev.getX() - downX;
+                    float dy = ev.getY() - downY;
+                    if (Math.abs(dx) > dp(10) && Math.abs(dx) > Math.abs(dy)) {
+                        draggingZoom = true;
+                        getParent().requestDisallowInterceptTouchEvent(true);
+                        if (onDragState != null) onDragState.accept(true);
+                        return true;
+                    }
+                    break;
+            }
+            return super.onInterceptTouchEvent(ev);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            if (!isZoomDock || !isEnabled()) return super.onTouchEvent(ev);
+            if (draggingZoom) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_MOVE:
+                        if (onDragDelta != null) onDragDelta.accept(ev.getX() - downX);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        draggingZoom = false;
+                        getParent().requestDisallowInterceptTouchEvent(false);
+                        if (onDragState != null) onDragState.accept(false);
+                        return true;
+                }
+            }
+            return super.onTouchEvent(ev);
         }
 
         void select(int index) {
@@ -774,17 +1469,30 @@ final class CameraScreen extends LinearLayout {
                 invalidate();
                 return;
             }
-            animation = ValueAnimator.ofFloat(position, index);
-            animation.setDuration(205);
+            final float startPos = position;
+            animation = ValueAnimator.ofFloat(0f, 1f);
+            animation.setDuration(240);
             animation.setInterpolator(EASE_OUT);
             animation.addUpdateListener(a -> {
-                position = (float) a.getAnimatedValue();
+                float t = (float) a.getAnimatedValue();
+                position = startPos + (index - startPos) * t;
                 invalidate();
             });
             animation.start();
         }
 
         @Override protected void dispatchDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (isZoomDock && w > 0 && h > 0) {
+                bgRect.set(0.5f, 0.5f, w - 0.5f, h - 0.5f);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xff131211);
+                canvas.drawRoundRect(bgRect, dp(22), dp(22), paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(0.9f)));
+                paint.setColor(0xff2c2823);
+                canvas.drawRoundRect(bgRect, dp(22), dp(22), paint);
+            }
             if (position >= 0 && getChildCount() > 0) {
                 int from = Math.min((int) position, getChildCount() - 1);
                 View a = getChildAt(from), b = getChildAt(Math.min(from + 1, getChildCount() - 1));
@@ -793,19 +1501,209 @@ final class CameraScreen extends LinearLayout {
                 float right = a.getRight() + (b.getRight() - a.getRight()) * t;
                 selection.set(left + dp(1), getPaddingTop() + dp(1),
                         right - dp(1), getHeight() - getPaddingBottom() - dp(1));
-                paint.setColor(SELECTED);
+                paint.setColor(isZoomDock ? 0xff241f18 : SELECTED);
                 paint.setStyle(Paint.Style.FILL);
-                canvas.drawRoundRect(selection, dp(18), dp(18), paint);
+                float radius = isZoomDock ? dp(18) : dp(12);
+                canvas.drawRoundRect(selection, radius, radius, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(1f)));
+                paint.setColor(isZoomDock ? 0xaaE89B3C : 0x55e89b3c);
+                canvas.drawRoundRect(selection, radius, radius, paint);
+                if (isZoomDock) {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(ACCENT);
+                    canvas.drawCircle(selection.centerX(), selection.top + dp(3.5f), dp(1.5f), paint);
+                }
             }
             super.dispatchDraw(canvas);
         }
     }
 
-    /** Precision tactile horizontal ruler dial for EV and Kelvin control. */
+    /** Precision logarithmic continuous focal-length zoom ruler with haptic optical detents. */
+    final class ZoomRulerView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path needlePath = new Path();
+        private float minFactor = 0.78f, maxFactor = 6.0f, value = 1.0f;
+        private int mainMm = 23;
+        private float[] opticalStops = new float[]{0.78f, 1.0f, 2.57f};
+        private int lastTickBin = Integer.MIN_VALUE;
+        private float downX, startValue;
+        private Consumer<Float> onZoomChange;
+        private Runnable onInteractionEnd;
+
+        ZoomRulerView(Context context) { super(context); }
+
+        void configure(java.util.List<CameraInput.Lens> lenses, int mainMm) {
+            this.mainMm = Math.max(15, mainMm);
+            if (lenses != null && !lenses.isEmpty()) {
+                opticalStops = new float[lenses.size()];
+                float min = 1f;
+                float maxStop = 1f;
+                for (int i = 0; i < lenses.size(); i++) {
+                    int mm = lenses.get(i).equivalentMm > 0 ? lenses.get(i).equivalentMm : this.mainMm;
+                    float f = (float) mm / this.mainMm;
+                    opticalStops[i] = f;
+                    if (i == 0 || f < min) min = f;
+                    if (f > maxStop) maxStop = f;
+                }
+                minFactor = Math.min(1f, min);
+                maxFactor = Math.max(5.0f, maxStop * 2.4f);
+            }
+            invalidate();
+        }
+
+        void setListeners(Consumer<Float> onZoomChange, Runnable onInteractionEnd) {
+            this.onZoomChange = onZoomChange;
+            this.onInteractionEnd = onInteractionEnd;
+        }
+
+        float minFactor() { return minFactor; }
+        float maxFactor() { return maxFactor; }
+
+        void setValue(float factor) {
+            this.value = Math.max(minFactor, Math.min(maxFactor, factor));
+            this.lastTickBin = Math.round(toLogNorm(this.value) * 48f);
+            invalidate();
+        }
+
+        private float startExternalValue;
+
+        void beginExternalDrag(float initialFactor) {
+            startExternalValue = Math.max(minFactor, Math.min(maxFactor, initialFactor));
+            setValue(startExternalValue);
+        }
+
+        void dragExternal(float deltaX) {
+            float span = Math.max(dp(180), getWidth() > 0 ? getWidth() - dp(32) : dp(260));
+            applyDrag(startExternalValue, deltaX / span);
+        }
+
+        private float toLogNorm(float factor) {
+            double lo = Math.log(minFactor);
+            double hi = Math.log(maxFactor);
+            double cur = Math.log(Math.max(minFactor, Math.min(maxFactor, factor)));
+            return (float) Math.max(0.0, Math.min(1.0, (cur - lo) / Math.max(1e-4, hi - lo)));
+        }
+
+        private float fromLogNorm(float norm) {
+            double lo = Math.log(minFactor);
+            double hi = Math.log(maxFactor);
+            return (float) Math.exp(lo + Math.max(0f, Math.min(1f, norm)) * (hi - lo));
+        }
+
+        private void applyDrag(float anchorVal, float deltaNorm) {
+            float targetNorm = Math.max(0f, Math.min(1f, toLogNorm(anchorVal) - deltaNorm * 0.95f));
+            float next = fromLogNorm(targetNorm);
+            for (float stop : opticalStops) {
+                if (Math.abs(next - stop) < 0.032f) {
+                    next = stop;
+                    break;
+                }
+            }
+            int bin = Math.round(targetNorm * 48f);
+            if (bin != lastTickBin) {
+                lastTickBin = bin;
+                if (tactile != null) tactile.dialTick(this);
+                else performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            }
+            if (Math.abs(next - value) >= 0.004f) {
+                value = next;
+                invalidate();
+                if (onZoomChange != null) onZoomChange.accept(value);
+            }
+        }
+
+        @Override public boolean performClick() { return super.performClick(); }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (!isEnabled()) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getX();
+                    startValue = value;
+                    cancelZoomAutoCollapse();
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float span = Math.max(1f, getWidth() - dp(32));
+                    applyDrag(startValue, (e.getX() - downX) / span);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                    if (onInteractionEnd != null) onInteractionEnd.run();
+                    return true;
+            }
+            return super.onTouchEvent(e);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float cx = w * 0.5f;
+            float span = w - dp(24);
+            float scaleSpread = span * 0.85f;
+            float norm = toLogNorm(value);
+
+            int ticks = 48;
+            paint.setTextSize(dp(9.5f));
+            paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            paint.setFontFeatureSettings("tnum");
+
+            for (int i = 0; i <= ticks; i++) {
+                float tn = i / (float) ticks;
+                float x = cx + (tn - norm) * scaleSpread;
+                if (x < dp(6) || x > w - dp(6)) continue;
+                float dist = Math.abs(x - cx) / (span * 0.5f);
+                if (dist > 1f) continue;
+                int alpha = Math.round(220 * Math.max(0.08f, 1f - dist * dist));
+                boolean major = (i % 6 == 0);
+                float dip = dist * dist * dp(6f);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setColor((alpha << 24) | (major ? 0xf4f1ea : 0x8d877f));
+                paint.setStrokeWidth(major ? dp(1.4f) : dp(0.9f));
+                canvas.drawLine(x, dp(16) + dip, x, h - dp(8) + dip * 0.3f, paint);
+            }
+
+            // Optical focal-length markers above scale
+            for (float stop : opticalStops) {
+                float sn = toLogNorm(stop);
+                float x = cx + (sn - norm) * scaleSpread;
+                if (x < dp(12) || x > w - dp(12)) continue;
+                boolean near = Math.abs(stop - value) < 0.04f;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(near ? ACCENT : 0xffb8b1a7);
+                canvas.drawCircle(x, dp(10), dp(2f), paint);
+                String lbl = formatZoomBadge(stop);
+                float tw = paint.measureText(lbl);
+                canvas.drawText(lbl, x - tw * 0.5f, dp(7), paint);
+            }
+
+            // Warm amber center needle
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(ACCENT);
+            needlePath.reset();
+            needlePath.moveTo(cx - dp(3.5f), dp(2));
+            needlePath.lineTo(cx + dp(3.5f), dp(2));
+            needlePath.lineTo(cx, dp(7));
+            needlePath.close();
+            canvas.drawPath(needlePath, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2f));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            canvas.drawLine(cx, dp(6.5f), cx, h - dp(4), paint);
+        }
+    }
+
+    /** Curved analog Hasselblad exposure meter & luminous Kelvin prism with 3D rotary knob. */
     final class DialWheel extends View {
         private final float minVal, maxVal, step;
         private final boolean wbGradient;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Bitmap knobBmp;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final RectF knobDst = new RectF();
+        private final RectF arcBounds = new RectF();
+        private final Path needlePath = new Path();
         private float value, downX, startVal;
         private int lastTickIndex = Integer.MIN_VALUE;
         private Consumer<Float> listener;
@@ -817,6 +1715,7 @@ final class CameraScreen extends LinearLayout {
             this.step = step;
             this.value = initial;
             this.wbGradient = wbGradient;
+            this.knobBmp = OpticalMaterials.knob3d(context);
         }
 
         void setOnValueChangeListener(Consumer<Float> listener) {
@@ -829,6 +1728,10 @@ final class CameraScreen extends LinearLayout {
             invalidate();
         }
 
+        @Override public boolean performClick() {
+            return super.performClick();
+        }
+
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (!isEnabled()) return false;
             switch (e.getActionMasked()) {
@@ -838,14 +1741,15 @@ final class CameraScreen extends LinearLayout {
                     getParent().requestDisallowInterceptTouchEvent(true);
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    float span = Math.max(1f, getWidth() - dp(32));
+                    float span = Math.max(1f, getWidth() - dp(48));
                     float deltaRatio = (e.getX() - downX) / (span * 0.8f);
                     float raw = Math.max(minVal, Math.min(maxVal, startVal - deltaRatio * (maxVal - minVal)));
                     int tick = Math.round((raw - minVal) / step);
                     float snapped = Math.max(minVal, Math.min(maxVal, minVal + tick * step));
                     if (tick != lastTickIndex) {
                         lastTickIndex = tick;
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        if (tactile != null) tactile.dialTick(this);
+                        else performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         value = snapped;
                         invalidate();
                         if (listener != null) listener.accept(snapped);
@@ -862,37 +1766,78 @@ final class CameraScreen extends LinearLayout {
         @Override protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            float cx = w * 0.5f;
-            float tickSpacing = dp(10);
-            int totalSteps = Math.round((maxVal - minVal) / step);
-            float currentStep = (value - minVal) / step;
+
+            // Left 3D Blender machined knurled rotary dial indicator
+            float knobSize = Math.min(dp(38), h - dp(4));
+            float knobCx = dp(4) + knobSize * 0.5f;
+            float knobCy = h * 0.5f;
+            if (knobBmp != null) {
+                knobDst.set(knobCx - knobSize * 0.5f, knobCy - knobSize * 0.5f,
+                        knobCx + knobSize * 0.5f, knobCy + knobSize * 0.5f);
+                canvas.drawBitmap(knobBmp, null, knobDst, paint);
+            }
+
+            // Curved analog scale + sweeping amber needle across the remaining instrument bay
+            float scaleLeft = knobDst.right + dp(10);
+            float scaleRight = w - dp(10);
+            float cx = (scaleLeft + scaleRight) * 0.5f;
+            float span = Math.max(1f, scaleRight - scaleLeft);
+            float norm = (value - minVal) / Math.max(1e-4f, maxVal - minVal);
+
+            // Subtle curved horizon arc
+            float arcRadius = span * 1.45f;
+            float arcCy = h * 0.28f + arcRadius;
+            arcBounds.set(cx - arcRadius, arcCy - arcRadius, cx + arcRadius, arcCy + arcRadius);
 
             if (wbGradient) {
-                paint.setShader(new LinearGradient(dp(16), 0, w - dp(16), 0,
-                        new int[]{0x558ab4f8, 0x33ffffff, 0x55ffb74d}, null, Shader.TileMode.CLAMP));
-                paint.setStrokeWidth(dp(2));
-                canvas.drawLine(dp(16), h - dp(4), w - dp(16), h - dp(4), paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(4));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setShader(new LinearGradient(scaleLeft, 0, scaleRight, 0,
+                        new int[]{0xff74a9ff, 0xfff4f1ea, 0xffffb14a}, null, Shader.TileMode.CLAMP));
+                canvas.drawArc(arcBounds, 250f, 40f, false, paint);
                 paint.setShader(null);
             }
 
+            int totalSteps = Math.round((maxVal - minVal) / step);
+            float currentStep = (value - minVal) / step;
+            float tickSpacing = dp(9.5f);
             for (int i = 0; i <= totalSteps; i++) {
                 float x = cx + (i - currentStep) * tickSpacing;
-                if (x < dp(8) || x > w - dp(8)) continue;
-                float dist = Math.abs(x - cx) / (w * 0.5f);
+                if (x < scaleLeft || x > scaleRight) continue;
+                float dist = Math.abs(x - cx) / (span * 0.5f);
                 int alpha = Math.round(220 * Math.max(0.1f, 1f - dist * dist));
                 boolean major = (i % 5 == 0);
-                paint.setColor((alpha << 24) | (major ? 0xf5f5f2 : 0x8e8e93));
+                float curveDip = (dist * dist) * dp(7);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setColor((alpha << 24) | (major ? 0xf4f1ea : 0x9b968e));
                 paint.setStrokeWidth(major ? dp(1.5f) : dp(1));
-                float top = major ? dp(10) : dp(16);
-                float bot = h - dp(10);
-                canvas.drawLine(x, top, x, bot, paint);
+                canvas.drawLine(x, dp(12) + curveDip, x, h - dp(10) + curveDip * 0.3f, paint);
             }
 
-            // Center stationary precision amber needle.
+            // Sweeping mechanical amber needle
+            float needleX = cx;
+            paint.setStyle(Paint.Style.FILL);
             paint.setColor(ACCENT);
+            needlePath.reset();
+            needlePath.moveTo(needleX - dp(4), dp(2));
+            needlePath.lineTo(needleX + dp(4), dp(2));
+            needlePath.lineTo(needleX, dp(7.5f));
+            needlePath.close();
+            canvas.drawPath(needlePath, paint);
+            paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(2.2f));
             paint.setStrokeCap(Paint.Cap.ROUND);
-            canvas.drawLine(cx, dp(4), cx, h - dp(5), paint);
+            canvas.drawLine(needleX, dp(7), needleX, h - dp(5), paint);
+
+            // Subtle rotating phase dot around the 3D knob rim
+            double angle = Math.toRadians(-140.0 + norm * 280.0);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(ACCENT);
+            canvas.drawCircle(
+                    knobCx + (float) (Math.sin(angle) * knobSize * 0.27f),
+                    knobCy - (float) (Math.cos(angle) * knobSize * 0.27f),
+                    dp(2f), paint);
         }
     }
 
@@ -907,9 +1852,14 @@ final class CameraScreen extends LinearLayout {
         private float clipFraction;
         private float rollDeg, pitchDeg;
         private float focusX = -1, focusY = -1, focusScale = 1f;
-        private boolean focusVisible, focusLocked, draggingEv;
+        private boolean focusVisible, focusLocked, draggingEv, zoomBadgeVisible, splitLabelsVisible;
         private float evDisplay;
+        private String zoomBadgeText = "", splitRightLabel = "";
         private ValueAnimator reticleAnim;
+        private final Runnable fadeZoomBadge = () -> {
+            zoomBadgeVisible = false;
+            invalidate();
+        };
         private final Runnable fadeReticle = () -> {
             if (!focusLocked && !draggingEv) {
                 focusVisible = false;
@@ -918,6 +1868,22 @@ final class CameraScreen extends LinearLayout {
         };
 
         FinderOverlay(Context context) { super(context); }
+
+        void setFilterSplitLabels(boolean visible, String rightLabel) {
+            String nextRight = rightLabel == null ? "" : rightLabel;
+            if (this.splitLabelsVisible == visible && nextRight.equals(this.splitRightLabel)) return;
+            this.splitLabelsVisible = visible;
+            this.splitRightLabel = nextRight;
+            invalidate();
+        }
+
+        void showZoomBadge(String text) {
+            removeCallbacks(fadeZoomBadge);
+            zoomBadgeText = text;
+            zoomBadgeVisible = true;
+            invalidate();
+            postDelayed(fadeZoomBadge, 1100);
+        }
 
         void setShowGrid(boolean show) { this.showGrid = show; invalidate(); }
         void setShowHistogram(boolean show) { this.showHistogram = show; invalidate(); }
@@ -931,6 +1897,7 @@ final class CameraScreen extends LinearLayout {
         }
 
         void setHorizon(float roll, float pitch) {
+            if (Math.abs(roll - rollDeg) < 0.45f && Math.abs(pitch - pitchDeg) < 0.7f) return;
             this.rollDeg = roll;
             this.pitchDeg = pitch;
             if (showGrid) invalidate();
@@ -980,16 +1947,14 @@ final class CameraScreen extends LinearLayout {
             if (w <= 0 || h <= 0) return;
 
             if (showGrid) {
-                // Rule of thirds hairline
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(1f, dp(0.75f)));
-                paint.setColor(0x30ffffff);
+                paint.setColor(0x2cffffff);
                 canvas.drawLine(w / 3f, 0, w / 3f, h, paint);
                 canvas.drawLine(2f * w / 3f, 0, 2f * w / 3f, h, paint);
                 canvas.drawLine(0, h / 3f, w, h / 3f, paint);
                 canvas.drawLine(0, 2f * h / 3f, w, 2f * h / 3f, paint);
 
-                // Horizon spirit level (fades gracefully when camera points straight down/up)
                 float pitchFade = 1f - Math.max(0f, Math.min(1f, (Math.abs(pitchDeg) - 54f) / 14f));
                 if (pitchFade > 0.02f) {
                     float cx = w * 0.5f, cy = h * 0.5f;
@@ -997,13 +1962,11 @@ final class CameraScreen extends LinearLayout {
                     float err = rollDeg - nearest90;
                     boolean level = Math.abs(err) < 1.3f;
                     int a = Math.round(pitchFade * (level ? 240 : 175));
-                    paint.setColor((a << 24) | (level ? 0xe8a838 : 0xffffff));
+                    paint.setColor((a << 24) | (level ? 0xe89b3c : 0xf4f1ea));
                     paint.setStrokeWidth(dp(1.25f));
                     paint.setStrokeCap(Paint.Cap.ROUND);
-                    // Outer fixed reference ticks
                     canvas.drawLine(cx - dp(38), cy, cx - dp(26), cy, paint);
                     canvas.drawLine(cx + dp(26), cy, cx + dp(38), cy, paint);
-                    // Rotating center level bar
                     canvas.save();
                     canvas.rotate(-err, cx, cy);
                     canvas.drawLine(cx - dp(21), cy, cx - dp(6), cy, paint);
@@ -1017,11 +1980,11 @@ final class CameraScreen extends LinearLayout {
                 float right = w - dp(10), top = dp(10);
                 histBox.set(right - hw, top, right, top + hh);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0x9a09090a);
+                paint.setColor(0x9a0b0b0c);
                 canvas.drawRoundRect(histBox, dp(6), dp(6), paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(1f, dp(0.75f)));
-                paint.setColor(0x36ffffff);
+                paint.setColor(0x36f4f1ea);
                 canvas.drawRoundRect(histBox, dp(6), dp(6), paint);
 
                 float padX = dp(4), padY = dp(4);
@@ -1037,7 +2000,7 @@ final class CameraScreen extends LinearLayout {
                 histPath.lineTo(histBox.left + padX + plotW, baseY);
                 histPath.close();
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xc8eeeeeb);
+                paint.setColor(0xc8f4f1ea);
                 canvas.drawPath(histPath, paint);
 
                 if (clipFraction > 0.015f) {
@@ -1054,7 +2017,7 @@ final class CameraScreen extends LinearLayout {
                 float pw = tw + dp(20), ph = dp(24);
                 lockPill.set(w * 0.5f - pw * 0.5f, dp(10), w * 0.5f + pw * 0.5f, dp(10) + ph);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xb809090a);
+                paint.setColor(0xc00b0b0c);
                 canvas.drawRoundRect(lockPill, dp(12), dp(12), paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(dp(1));
@@ -1075,24 +2038,22 @@ final class CameraScreen extends LinearLayout {
                 paint.setStrokeWidth(dp(1.5f));
                 paint.setStrokeCap(Paint.Cap.SQUARE);
                 paint.setColor(focusLocked || draggingEv ? ACCENT : INK);
-                // Top-left
                 canvas.drawLine(cx - half, cy - half + arm, cx - half, cy - half, paint);
                 canvas.drawLine(cx - half, cy - half, cx - half + arm, cy - half, paint);
-                // Top-right
                 canvas.drawLine(cx + half - arm, cy - half, cx + half, cy - half, paint);
                 canvas.drawLine(cx + half, cy - half, cx + half, cy - half + arm, paint);
-                // Bottom-left
                 canvas.drawLine(cx - half, cy + half - arm, cx - half, cy + half, paint);
                 canvas.drawLine(cx - half, cy + half, cx - half + arm, cy + half, paint);
-                // Bottom-right
                 canvas.drawLine(cx + half - arm, cy + half, cx + half, cy + half, paint);
                 canvas.drawLine(cx + half, cy + half, cx + half, cy + half - arm, paint);
 
-                // Inline vertical EV bar next to reticle
+                paint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(cx, cy, dp(1.7f), paint);
+
                 if (draggingEv) {
                     float barX = cx + half + dp(12) > w - dp(16) ? cx - half - dp(12) : cx + half + dp(12);
                     float barHalf = dp(24);
-                    paint.setColor(0x66ffffff);
+                    paint.setColor(0x66f4f1ea);
                     paint.setStrokeWidth(dp(1.2f));
                     canvas.drawLine(barX, cy - barHalf, barX, cy + barHalf, paint);
                     float t = Math.max(-1f, Math.min(1f, evDisplay / 2f));
@@ -1102,9 +2063,113 @@ final class CameraScreen extends LinearLayout {
                     canvas.drawCircle(barX, dotY, dp(3.5f), paint);
                 }
             }
+
+            if (zoomBadgeVisible && !zoomBadgeText.isEmpty()) {
+                paint.setTextSize(dp(12));
+                paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                paint.setFontFeatureSettings("tnum");
+                float tw = paint.measureText(zoomBadgeText);
+                float pw = tw + dp(20), ph = dp(26);
+                lockPill.set(w * 0.5f - pw * 0.5f, h - ph - dp(12), w * 0.5f + pw * 0.5f, h - dp(12));
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xc8121110);
+                canvas.drawRoundRect(lockPill, dp(13), dp(13), paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(0.9f)));
+                paint.setColor(0x88e89b3c);
+                canvas.drawRoundRect(lockPill, dp(13), dp(13), paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(INK);
+                Paint.FontMetrics fm = paint.getFontMetrics();
+                canvas.drawText(zoomBadgeText, lockPill.centerX() - tw * 0.5f,
+                        lockPill.centerY() - (fm.ascent + fm.descent) * 0.5f, paint);
+            }
+
+            if (splitLabelsVisible && !splitRightLabel.isEmpty()) {
+                drawSplitSideBadge(canvas, "原彩", w * 0.25f, h - dp(26), false);
+                drawSplitSideBadge(canvas, splitRightLabel, w * 0.75f, h - dp(26), true);
+            }
+        }
+
+        private void drawSplitSideBadge(Canvas canvas, String text, float cx, float cy, boolean accent) {
+            paint.setTextSize(dp(11));
+            paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            float tw = paint.measureText(text);
+            float pw = tw + dp(16), ph = dp(22);
+            lockPill.set(cx - pw * 0.5f, cy - ph * 0.5f, cx + pw * 0.5f, cy + ph * 0.5f);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xc40e0d0c);
+            canvas.drawRoundRect(lockPill, dp(11), dp(11), paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, dp(0.8f)));
+            paint.setColor(accent ? ACCENT : 0x55f4f1ea);
+            canvas.drawRoundRect(lockPill, dp(11), dp(11), paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(accent ? ACCENT : INK);
+            Paint.FontMetrics fm = paint.getFontMetrics();
+            canvas.drawText(text, lockPill.centerX() - tw * 0.5f,
+                    lockPill.centerY() - (fm.ascent + fm.descent) * 0.5f, paint);
         }
     }
 
+    /** Crisp mechanical iris pulse across the optical viewfinder on shutter release. */
+    private final class LeafShutterBlink extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix shaderMatrix = new Matrix();
+        private final RadialGradient radial = new RadialGradient(0f, 0f, 1f,
+                new int[]{0x4e060607, 0xb0060607},
+                new float[]{0.45f, 1f}, Shader.TileMode.CLAMP);
+        private ValueAnimator anim;
+        private float progress;
+        private boolean playing;
+
+        LeafShutterBlink(Context context) {
+            super(context);
+            setAlpha(1f);
+        }
+
+        void play() {
+            if (!ValueAnimator.areAnimatorsEnabled()) return;
+            if (anim != null) anim.cancel();
+            playing = true;
+            anim = ValueAnimator.ofFloat(0f, 1f);
+            anim.setDuration(175);
+            anim.setInterpolator(EASE_OUT);
+            anim.addUpdateListener(a -> {
+                progress = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            anim.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator animation) {
+                    playing = false;
+                    invalidate();
+                }
+            });
+            anim.start();
+        }
+
+        void cancel() {
+            if (anim != null) anim.cancel();
+            playing = false;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (!playing) return;
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float pulse = (float) Math.sin(progress * Math.PI);
+            float radius = (float) Math.hypot(w * 0.5f, h * 0.5f) * (1.05f - 0.30f * pulse);
+            shaderMatrix.setScale(Math.max(1f, radius), Math.max(1f, radius));
+            shaderMatrix.postTranslate(w * 0.5f, h * 0.5f);
+            radial.setLocalMatrix(shaderMatrix);
+            paint.setShader(radial);
+            paint.setAlpha(Math.round(255 * pulse));
+            canvas.drawRect(0f, 0f, w, h, paint);
+        }
+    }
+
+    /** Recessed 3D medium-format optical hood frame with gyroscopic parallax shadows. */
     private final class FinderFrame extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path mask = new Path();
@@ -1121,22 +2186,48 @@ final class CameraScreen extends LinearLayout {
         }
 
         @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(BG);
+            paint.setColor(0xff0f0e0d);
             canvas.drawPath(mask, paint);
+
+            // Static recessed optical hood inner rim + machined outer chamfer
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2.2f));
+            paint.setColor(0x88000000);
+            bounds.set(dp(1), dp(1), w - dp(1), h - dp(1));
+            canvas.drawRoundRect(bounds, dp(6), dp(6), paint);
+
+            paint.setStrokeWidth(Math.max(1f, dp(0.9f)));
+            paint.setColor(titaniumChassis ? 0x3ad2c6b4 : 0x20d2c6b4);
+            bounds.set(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f));
+            canvas.drawRoundRect(bounds, dp(6), dp(6), paint);
         }
     }
 
     static final class Mark extends View {
         static final int SHUTTER = 0, FILTER = 1, GALLERY = 2, SETTINGS = 3, BACK = 4, GRID = 5, SHARE = 6, HELP = 7, DELETE = 8, ALBUM_GRID = 9;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF arcBounds = new RectF();
         private final int kind;
+        private PhotoFilter filterIcon = PhotoFilter.ORIGINAL;
+        private int tintOverride;
         private boolean captureActive;
         private float sweepPhase;
         private ValueAnimator sweepAnim;
 
         Mark(Context context, int kind) { super(context); this.kind = kind; }
+
+        void setTintOverride(int color) {
+            this.tintOverride = color;
+            invalidate();
+        }
+
+        void setFilterIcon(PhotoFilter filter) {
+            this.filterIcon = filter == null ? PhotoFilter.ORIGINAL : filter;
+            invalidate();
+        }
 
         @Override public CharSequence getAccessibilityClassName() {
             return isClickable() ? android.widget.Button.class.getName() : super.getAccessibilityClassName();
@@ -1177,16 +2268,17 @@ final class CameraScreen extends LinearLayout {
             canvas.translate(getPaddingLeft(), getPaddingTop());
             canvas.scale((getWidth() - getPaddingLeft() - getPaddingRight()) / 48f,
                     (getHeight() - getPaddingTop() - getPaddingBottom()) / 48f);
-            paint.setColor(isSelected() ? ACCENT : INK);
+            int baseInk = tintOverride != 0 ? tintOverride : INK;
+            paint.setColor(isSelected() ? ACCENT : baseInk);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(1.65f);
+            paint.setStrokeWidth(1.5f);
             paint.setStrokeCap(Paint.Cap.ROUND);
             switch (kind) {
                 case SHUTTER:
                     paint.setStrokeWidth(1.4f);
-                    paint.setColor(captureActive ? 0x44f5f5f2 : INK);
+                    paint.setColor(captureActive ? 0x44f4f1ea : baseInk);
                     canvas.drawCircle(24, 24, 22.0f, paint);
-                    paint.setColor(captureActive ? 0xffd0cfc8 : 0xfff5f5f0);
+                    paint.setColor(captureActive ? 0xffd0cfc8 : 0xfff4f1ea);
                     paint.setStyle(Paint.Style.FILL);
                     canvas.drawCircle(24, 24, captureActive ? 16.8f : 18.4f, paint);
                     if (captureActive) {
@@ -1198,13 +2290,25 @@ final class CameraScreen extends LinearLayout {
                     }
                     break;
                 case FILTER:
+                    if (isActivated()) {
+                        paint.setStyle(Paint.Style.FILL);
+                        paint.setColor(0x48e89b3c);
+                        canvas.drawCircle(24, 18.5f, 6.8f, paint);
+                        paint.setColor(0x40b8925a);
+                        canvas.drawCircle(19.5f, 26.2f, 6.8f, paint);
+                        paint.setColor(0x407da0c4);
+                        canvas.drawCircle(28.5f, 26.2f, 6.8f, paint);
+                    }
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(1.55f);
+                    paint.setColor(isSelected() || isActivated() ? ACCENT : baseInk);
                     canvas.drawCircle(24, 18.5f, 6.8f, paint);
                     canvas.drawCircle(19.5f, 26.2f, 6.8f, paint);
                     canvas.drawCircle(28.5f, 26.2f, 6.8f, paint);
                     if (isActivated()) {
                         paint.setStyle(Paint.Style.FILL);
                         paint.setColor(ACCENT);
-                        canvas.drawCircle(36.5f, 11.5f, 2.5f, paint);
+                        canvas.drawCircle(36.5f, 11.5f, 2.4f, paint);
                     }
                     break;
                 case GALLERY:
@@ -1227,7 +2331,7 @@ final class CameraScreen extends LinearLayout {
                     canvas.drawLine(15, 24, 23, 32, paint);
                     break;
                 case GRID:
-                    paint.setStrokeWidth(1.45f);
+                    paint.setStrokeWidth(1.55f);
                     canvas.drawRoundRect(12, 12, 36, 36, 3, 3, paint);
                     canvas.drawLine(20, 12.5f, 20, 35.5f, paint);
                     canvas.drawLine(28, 12.5f, 28, 35.5f, paint);
@@ -1244,9 +2348,9 @@ final class CameraScreen extends LinearLayout {
                     canvas.drawLine(33, 34, 33, 25, paint);
                     break;
                 case HELP:
-                    paint.setStrokeWidth(1.45f);
+                    paint.setStrokeWidth(1.55f);
                     canvas.drawCircle(24, 24, 12.2f, paint);
-                    paint.setStrokeWidth(1.65f);
+                    paint.setStrokeWidth(1.75f);
                     arcBounds.set(20.6f, 16.8f, 27.4f, 23.4f);
                     canvas.drawArc(arcBounds, 200f, 225f, false, paint);
                     canvas.drawLine(24, 23.4f, 24, 26.8f, paint);
@@ -1278,30 +2382,120 @@ final class CameraScreen extends LinearLayout {
         }
     }
 
-    private final class GalleryRing extends View {
+    /** 3D ruby-amber darkroom safelight pilot jewel next to the film ejection slot. */
+    private final class SafelightJewel extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF arc = new RectF();
         private ValueAnimator anim;
-        private float angle;
+        private float pulse;
         private boolean active;
 
-        GalleryRing(Context context) { super(context); }
+        SafelightJewel(Context context) { super(context); }
 
         void setActive(boolean active) {
             if (this.active == active) return;
             this.active = active;
-            setVisibility(active ? VISIBLE : GONE);
             if (anim != null) {
                 anim.cancel();
                 anim = null;
             }
             if (active && ValueAnimator.areAnimatorsEnabled()) {
-                anim = ValueAnimator.ofFloat(0f, 360f);
-                anim.setDuration(880);
+                anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(1100);
+                anim.setRepeatCount(ValueAnimator.INFINITE);
+                anim.addUpdateListener(a -> {
+                    pulse = (float) a.getAnimatedValue();
+                    invalidate();
+                });
+                anim.start();
+            } else {
+                invalidate();
+            }
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float cx = getWidth() * 0.5f, cy = getHeight() * 0.5f;
+            float r = Math.min(cx, cy) - dp(1.5f);
+            if (r <= 0) return;
+            paint.setStyle(Paint.Style.FILL);
+            if (active) {
+                float glow = 0.55f + 0.45f * (float) Math.sin(pulse * 2.0 * Math.PI);
+                paint.setColor(Color.argb(Math.round(130 * glow), 232, 122, 36));
+                canvas.drawCircle(cx, cy, r + dp(2), paint);
+                paint.setColor(Color.argb(Math.round(255 * (0.75f + 0.25f * glow)), 255, 148, 56));
+            } else {
+                paint.setColor(0xff2a2520);
+            }
+            canvas.drawCircle(cx, cy, r, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, dp(0.75f)));
+            paint.setColor(0x55ffffff);
+            canvas.drawCircle(cx, cy, r, paint);
+        }
+    }
+
+    /** Darkroom developing well overlay inside the ejected miniature print. */
+    private final class DarkroomWellView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint sweepPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix sweepMatrix = new Matrix();
+        private final LinearGradient sweepShader = new LinearGradient(0f, 0f, 1f, 0.8f,
+                new int[]{0x00e89b3c, 0x4de89b3c, 0x00e89b3c},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
+        private final ColorMatrixColorFilter latentFilter;
+        private final RectF dst = new RectF();
+        private Bitmap latent;
+        private ValueAnimator anim;
+        private float phase;
+        private boolean active;
+
+        DarkroomWellView(Context context) {
+            super(context);
+            sweepPaint.setShader(sweepShader);
+            ColorMatrix cm = new ColorMatrix();
+            cm.setSaturation(0.22f);
+            cm.postConcat(new ColorMatrix(new float[]{
+                    1.05f, 0, 0, 0, 8,
+                    0, 0.92f, 0, 0, 2,
+                    0, 0, 0.78f, 0, -4,
+                    0, 0, 0, 1, 0
+            }));
+            latentFilter = new ColorMatrixColorFilter(cm);
+        }
+
+        void setLatent(Bitmap bmp) {
+            this.latent = bmp;
+            invalidate();
+        }
+
+        void clearLatent() {
+            this.latent = null;
+            invalidate();
+        }
+
+        void setActive(boolean active) {
+            if (this.active == active) return;
+            this.active = active;
+            setVisibility(active ? VISIBLE : GONE);
+            if (!active) latent = null;
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+            }
+            if (active && ValueAnimator.areAnimatorsEnabled()) {
+                anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(1400);
                 anim.setRepeatCount(ValueAnimator.INFINITE);
                 anim.setInterpolator(new LinearInterpolator());
                 anim.addUpdateListener(a -> {
-                    angle = (float) a.getAnimatedValue();
+                    phase = (float) a.getAnimatedValue();
                     invalidate();
                 });
                 anim.start();
@@ -1322,19 +2516,25 @@ final class CameraScreen extends LinearLayout {
             if (!active) return;
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0x6609090a);
-            canvas.drawRect(0, 0, w, h, paint);
 
-            float cx = w * 0.5f, cy = h * 0.5f, r = dp(10.5f);
-            arc.set(cx - r, cy - r, cx + r, cy + r);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(2));
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setColor(0x44ffffff);
-            canvas.drawCircle(cx, cy, r, paint);
-            paint.setColor(ACCENT);
-            canvas.drawArc(arc, angle, 110f, false, paint);
+            if (latent != null && !latent.isRecycled()) {
+                paint.setColorFilter(latentFilter);
+                float scale = Math.max((float) w / latent.getWidth(), (float) h / latent.getHeight());
+                float dw = latent.getWidth() * scale, dh = latent.getHeight() * scale;
+                dst.set((w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f);
+                canvas.drawBitmap(latent, null, dst, paint);
+                paint.setColorFilter(null);
+            } else {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0x99141312);
+                canvas.drawRect(0, 0, w, h, paint);
+            }
+
+            float sx = -w + 3f * w * phase;
+            sweepMatrix.setScale(w * 0.85f, Math.max(1f, h));
+            sweepMatrix.postTranslate(sx, 0f);
+            sweepShader.setLocalMatrix(sweepMatrix);
+            canvas.drawRect(0, 0, w, h, sweepPaint);
         }
     }
 }

@@ -98,11 +98,13 @@ public final class CameraInput {
         this.listener = listener;
     }
 
-    public void open(SurfaceTexture input) { open(input, null); }
+    public void open(SurfaceTexture input) { open(input, null, true); }
 
-    public void open(SurfaceTexture input, String lensId) {
+    public void open(SurfaceTexture input, String lensId) { open(input, lensId, true); }
+
+    public void open(SurfaceTexture input, String lensId, boolean allowBurst) {
         close();
-        Run run = new Run(input, lensId);
+        Run run = new Run(input, lensId, allowBurst);
         current = run;
         WORKER.post(run::start);
     }
@@ -174,6 +176,16 @@ public final class CameraInput {
         return run == null ? new float[]{-2f, 2f, 1f / 6f} : run.evRange();
     }
 
+    public float maxZoomRatio() {
+        Run run = current;
+        return run == null ? 1f : run.maxHwZoom;
+    }
+
+    public void setZoomRatio(float ratio) {
+        Run run = current;
+        if (run != null) WORKER.post(() -> run.setZoomRatio(ratio));
+    }
+
     public void focusAndMeter(float normX, float normY, boolean lockAeAf) {
         Run run = current;
         if (run != null) WORKER.post(() -> run.focusAndMeter(normX, normY, lockAeAf));
@@ -198,6 +210,7 @@ public final class CameraInput {
         CaptureRequest.Builder request;
         Surface surface;
         final String requestedLens;
+        final boolean allowBurst;
         Lens lens;
         final List<Setup> setups = new ArrayList<>();
         int index;
@@ -205,6 +218,8 @@ public final class CameraInput {
         Setup selected;
         int guardSteps, userSteps, appliedSteps;
         float evStepValue = 1f / 6f, evMin = -2f, evMax = 2f;
+        volatile float maxHwZoom = 1f;
+        float appliedZoomRatio = 1f;
         volatile boolean highlightProtected;
         volatile int latestIso;
         volatile long latestExposureNs;
@@ -214,9 +229,10 @@ public final class CameraInput {
         final Runnable resetAfTask = this::clearFocusLock;
         volatile boolean ended;
 
-        Run(SurfaceTexture input, String requestedLens) {
+        Run(SurfaceTexture input, String requestedLens, boolean allowBurst) {
             this.input = input;
             this.requestedLens = requestedLens;
+            this.allowBurst = allowBurst;
         }
 
         int orientation() {
@@ -306,7 +322,7 @@ public final class CameraInput {
                 if (format != ImageFormat.UNKNOWN && full == null) continue;
                 for (int i = 0; i < previews.size(); i++) {
                     Size preview = previews.get(i);
-                    if (format == ImageFormat.RAW_SENSOR && i == 0) {
+                    if (format == ImageFormat.RAW_SENSOR && i == 0 && allowBurst) {
                         setups.add(new Setup(info, physicalId, preview, format, full, 6));
                     }
                     setups.add(new Setup(info, physicalId, preview, format, full, 2));
@@ -411,6 +427,14 @@ public final class CameraInput {
                     request.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
                 }
+                Range<Integer> fpsRange = pickPreviewFpsRange(characteristics);
+                if (fpsRange != null) {
+                    request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+                }
+                Range<Float> zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                maxHwZoom = (zoomRange != null && zoomRange.getUpper() != null)
+                        ? Math.max(1f, zoomRange.getUpper()) : 1f;
+                appliedZoomRatio = 1f;
                 setRepeating();
                 Setup configured = selected;
                 Log.i(TAG, "Configured lens=" + lens.id + " device=" + lens.deviceId
@@ -438,7 +462,7 @@ public final class CameraInput {
                                                      CaptureRequest r, TotalCaptureResult result) {
                 if (!active()) return;
                 long now = SystemClock.uptimeMillis();
-                if (now - lastTelemetryMs < 180) return;
+                if (now - lastTelemetryMs < 350) return;
                 lastTelemetryMs = now;
                 TotalCaptureResult phys = selected != null && selected.physicalId != null
                         ? result.getPhysicalCameraTotalResults().get(selected.physicalId) : null;
@@ -563,6 +587,21 @@ public final class CameraInput {
             }
         }
 
+        void setZoomRatio(float ratio) {
+            float clamped = Math.max(1f, Math.min(maxHwZoom, ratio));
+            if (!active() || session == null || request == null
+                    || Math.abs(clamped - appliedZoomRatio) < 0.005f) {
+                return;
+            }
+            try {
+                request.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped);
+                setRepeating();
+                appliedZoomRatio = clamped;
+            } catch (CameraAccessException | RuntimeException e) {
+                Log.w(TAG, "Hardware zoom ratio unavailable for this lens", e);
+            }
+        }
+
         void focusAndMeter(float normX, float normY, boolean lockAeAf) {
             if (!active() || session == null || request == null || characteristics == null) return;
             WORKER.removeCallbacks(resetAfTask);
@@ -577,10 +616,15 @@ public final class CameraInput {
                 case 270: sxNorm = 1f - ny; syNorm = nx; break;
                 default:  sxNorm = nx; syNorm = ny; break;
             }
-            int cx = activeRect.left + Math.round(sxNorm * activeRect.width());
-            int cy = activeRect.top + Math.round(syNorm * activeRect.height());
-            int halfW = Math.max(48, Math.round(activeRect.width() * 0.07f));
-            int halfH = Math.max(48, Math.round(activeRect.height() * 0.07f));
+            float z = Math.max(1f, appliedZoomRatio);
+            float cropW = activeRect.width() / z;
+            float cropH = activeRect.height() / z;
+            float cropLeft = activeRect.left + (activeRect.width() - cropW) * 0.5f;
+            float cropTop = activeRect.top + (activeRect.height() - cropH) * 0.5f;
+            int cx = Math.round(cropLeft + sxNorm * cropW);
+            int cy = Math.round(cropTop + syNorm * cropH);
+            int halfW = Math.max(48, Math.round(cropW * 0.07f));
+            int halfH = Math.max(48, Math.round(cropH * 0.07f));
             int left = Math.max(activeRect.left, Math.min(activeRect.right - 2 * halfW, cx - halfW));
             int top = Math.max(activeRect.top, Math.min(activeRect.bottom - 2 * halfH, cy - halfH));
             MeteringRectangle[] rect = {new MeteringRectangle(left, top, 2 * halfW, 2 * halfH, 1000)};
@@ -691,6 +735,22 @@ public final class CameraInput {
     static boolean contains(int[] choices, int value) {
         if (choices != null) for (int choice : choices) if (choice == value) return true;
         return false;
+    }
+
+    private static Range<Integer> pickPreviewFpsRange(CameraCharacteristics info) {
+        @SuppressWarnings("unchecked")
+        Range<Integer>[] ranges = info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges == null || ranges.length == 0) return null;
+        Range<Integer> best = null;
+        for (Range<Integer> r : ranges) {
+            if (r == null) continue;
+            int lo = r.getLower(), hi = r.getUpper();
+            if (hi < 24 || hi > 60 || lo > 30) continue;
+            if (best == null || hi > best.getUpper() || (hi == best.getUpper() && lo < best.getLower())) {
+                best = r;
+            }
+        }
+        return best;
     }
 
     private static long pixels(Size size) { return (long) size.getWidth() * size.getHeight(); }

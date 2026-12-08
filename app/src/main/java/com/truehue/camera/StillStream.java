@@ -259,6 +259,7 @@ final class StillStream {
                         CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
             }
         } else {
+            copy(preview, still, CaptureRequest.CONTROL_ZOOM_RATIO);
             still.set(CaptureRequest.JPEG_QUALITY, (byte) 97);
             still.set(CaptureRequest.JPEG_ORIENTATION, 0);
         }

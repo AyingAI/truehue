@@ -29,7 +29,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-/** Sleek obsidian optical surfaces, grouped cards, and pinch-zoom lightbox viewer. */
+/** Sculpted darkroom sheets, grouped cards, and 3D-perspective pinch-zoom viewer. */
 final class CameraPanels {
     private CameraPanels() {}
 
@@ -47,13 +47,13 @@ final class CameraPanels {
         android.graphics.drawable.GradientDrawable background = ui.rounded(CameraScreen.PANEL, 0, 0);
         int r = ui.dp(26);
         background.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-        background.setStroke(ui.dp(1), 0xff252529);
+        background.setStroke(ui.dp(1), 0xff3b3630);
         content.setBackground(background);
 
         LinearLayout scrollContent = new LinearLayout(context);
         scrollContent.setOrientation(LinearLayout.VERTICAL);
         View handle = new View(context);
-        handle.setBackground(ui.rounded(0xff3e3e44, 2, 0));
+        handle.setBackground(ui.rounded(0xff5a534b, 2, 0));
         LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(ui.dp(36), ui.dp(4));
         handleLp.gravity = Gravity.CENTER_HORIZONTAL;
         handleLp.bottomMargin = ui.dp(12);
@@ -82,7 +82,7 @@ final class CameraPanels {
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.setGravity(Gravity.BOTTOM);
         window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        window.setDimAmount(.64f);
+        window.setDimAmount(.66f);
         window.setWindowAnimations(ValueAnimator.areAnimatorsEnabled() ? R.style.CameraSheetAnimation : 0);
         return dialog;
     }
@@ -162,10 +162,10 @@ final class CameraPanels {
 
     static void option(CameraScreen ui, CompoundButton button) {
         button.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled}, {}},
-                new int[]{0xff64646a, CameraScreen.INK}));
+                new int[]{0xff67625b, CameraScreen.INK}));
         button.setButtonTintList(new ColorStateList(
                 new int[][]{{-android.R.attr.state_enabled}, {android.R.attr.state_checked}, {}},
-                new int[]{0xff525258, CameraScreen.ACCENT, CameraScreen.MUTED}));
+                new int[]{0xff534e48, CameraScreen.ACCENT, CameraScreen.MUTED}));
         button.setTextSize(14);
         button.setMinHeight(ui.dp(48));
         button.setPaddingRelative(ui.dp(6), ui.dp(10), ui.dp(6), ui.dp(10));
@@ -201,7 +201,7 @@ final class CameraPanels {
         return button;
     }
 
-    /** Pinch-zoomable, swipeable, and double-tap zoomable ImageView for photo review. */
+    /** Pinch-zoomable, 3D-perspective swipeable, and double-tap zoomable ImageView for photo review. */
     static final class ZoomableImageView extends ImageView {
         interface InteractionListener {
             void onTap();
@@ -226,6 +226,7 @@ final class CameraPanels {
         ZoomableImageView(Context context) {
             super(context);
             setScaleType(ScaleType.MATRIX);
+            setCameraDistance(10000f * context.getResources().getDisplayMetrics().density);
             scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override public boolean onScale(ScaleGestureDetector d) {
                     zoomBy(d.getScaleFactor(), d.getFocusX(), d.getFocusY());
@@ -283,6 +284,7 @@ final class CameraPanels {
             animate().cancel();
             setTranslationX(0f);
             setTranslationY(0f);
+            setRotationY(0f);
             setScaleX(1f);
             setScaleY(1f);
             setAlpha(1f);
@@ -295,11 +297,13 @@ final class CameraPanels {
             }
             animate().cancel();
             setTranslationY(0f);
-            setScaleX(1f);
-            setScaleY(1f);
-            setTranslationX(direction * dp(44));
+            setScaleX(0.95f);
+            setScaleY(0.95f);
+            setTranslationX(direction * dp(58));
+            setRotationY(direction * -8f);
             setAlpha(0.55f);
-            animate().translationX(0f).alpha(1f).setDuration(165).setInterpolator(EASE_OUT).start();
+            animate().translationX(0f).rotationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
+                    .setDuration(220).setInterpolator(EASE_OUT).start();
         }
 
         private float dp(float value) {
@@ -310,12 +314,13 @@ final class CameraPanels {
             if (!animated || !ValueAnimator.areAnimatorsEnabled()) {
                 setTranslationX(0f);
                 setTranslationY(0f);
+                setRotationY(0f);
                 setScaleX(1f);
                 setScaleY(1f);
                 return;
             }
-            animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
-                    .setDuration(150).setInterpolator(EASE_OUT).start();
+            animate().translationX(0f).translationY(0f).rotationY(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(170).setInterpolator(EASE_OUT).start();
         }
 
         @Override public void setImageBitmap(Bitmap bm) {
@@ -348,26 +353,32 @@ final class CameraPanels {
             resetSwipeOffset(false);
             float target = Math.max(1f, Math.min(5f, currentScale * factor));
             float actual = target / currentScale;
+            if (Math.abs(actual - 1f) < 1e-4f) return;
             currentScale = target;
             drawMatrix.postScale(actual, actual, fx, fy);
-            clampTranslation();
+            clampMatrix();
             setImageMatrix(drawMatrix);
         }
 
-        private void clampTranslation() {
+        private void clampMatrix() {
             Drawable d = getDrawable();
             if (d == null) return;
             RectF rect = new RectF(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
             drawMatrix.mapRect(rect);
-            float vw = getWidth(), vh = getHeight();
-            float dx = 0, dy = 0;
-            if (rect.width() <= vw) dx = (vw - rect.width()) * 0.5f - rect.left;
+            int vw = getWidth(), vh = getHeight();
+            float dx = 0f, dy = 0f;
+            if (rect.width() <= vw) dx = vw * 0.5f - rect.centerX();
             else if (rect.left > 0) dx = -rect.left;
             else if (rect.right < vw) dx = vw - rect.right;
-            if (rect.height() <= vh) dy = (vh - rect.height()) * 0.5f - rect.top;
+
+            if (rect.height() <= vh) dy = vh * 0.5f - rect.centerY();
             else if (rect.top > 0) dy = -rect.top;
             else if (rect.bottom < vh) dy = vh - rect.bottom;
             drawMatrix.postTranslate(dx, dy);
+        }
+
+        @Override public boolean performClick() {
+            return super.performClick();
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
@@ -379,73 +390,70 @@ final class CameraPanels {
                     downX = lastX = e.getX();
                     downY = lastY = e.getY();
                     touchMode = MODE_NONE;
-                    dragging = true;
+                    dragging = false;
                     flingHandled = false;
-                    break;
+                    return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    touchMode = MODE_PAN;
+                    resetSwipeOffset(false);
+                    return true;
                 case MotionEvent.ACTION_MOVE:
-                    if (!dragging || scaleDetector.isInProgress() || e.getPointerCount() != 1) {
-                        lastX = e.getX();
-                        lastY = e.getY();
-                        break;
-                    }
+                    if (scaleDetector.isInProgress() || e.getPointerCount() > 1) return true;
+                    float dx = e.getX() - lastX;
+                    float dy = e.getY() - lastY;
+                    float totalX = e.getX() - downX;
+                    float totalY = e.getY() - downY;
+                    if (!dragging && (Math.hypot(totalX, totalY) > dp(8))) dragging = true;
+
                     if (currentScale > 1.02f) {
                         touchMode = MODE_PAN;
-                        drawMatrix.postTranslate(e.getX() - lastX, e.getY() - lastY);
-                        clampTranslation();
-                        setImageMatrix(drawMatrix);
-                    } else {
-                        float dx = e.getX() - downX;
-                        float dy = e.getY() - downY;
-                        float slop = dp(12);
+                        if (dragging) {
+                            drawMatrix.postTranslate(dx, dy);
+                            clampMatrix();
+                            setImageMatrix(drawMatrix);
+                        }
+                    } else if (dragging) {
                         if (touchMode == MODE_NONE) {
-                            if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
-                                touchMode = MODE_SWIPE_X;
-                            } else if (dy > slop && dy > Math.abs(dx) * 1.35f) {
-                                touchMode = MODE_DISMISS_Y;
-                            }
+                            if (Math.abs(totalX) > Math.abs(totalY) * 1.1f) touchMode = MODE_SWIPE_X;
+                            else if (totalY > 0) touchMode = MODE_DISMISS_Y;
                         }
                         if (touchMode == MODE_SWIPE_X) {
-                            int delta = dx < 0 ? 1 : -1;
-                            boolean canMove = listener != null && listener.canSwipe(delta);
-                            setTranslationX(dx * (canMove ? 0.72f : 0.22f));
-                        } else if (touchMode == MODE_DISMISS_Y) {
-                            float clampedY = Math.max(0f, dy);
-                            setTranslationY(clampedY * 0.60f);
-                            float scale = 1f - Math.min(0.14f, clampedY / Math.max(1f, getHeight()) * 0.25f);
-                            setScaleX(scale);
-                            setScaleY(scale);
+                            int dir = totalX < 0 ? 1 : -1;
+                            float resist = (listener != null && listener.canSwipe(dir)) ? 0.55f : 0.18f;
+                            setTranslationX(totalX * resist);
+                            setRotationY(Math.max(-10f, Math.min(10f, (totalX / Math.max(1f, getWidth())) * 16f)));
+                        } else if (touchMode == MODE_DISMISS_Y && totalY > 0) {
+                            setTranslationY(totalY * 0.7f);
+                            float s = Math.max(0.84f, 1f - totalY / (Math.max(1f, getHeight()) * 2.2f));
+                            setScaleX(s);
+                            setScaleY(s);
                         }
                     }
                     lastX = e.getX();
                     lastY = e.getY();
-                    break;
+                    return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    if (dragging && !flingHandled && currentScale <= 1.02f) {
-                        float dx = e.getX() - downX;
-                        float dy = e.getY() - downY;
-                        if (e.getActionMasked() == MotionEvent.ACTION_UP && touchMode == MODE_SWIPE_X && listener != null) {
-                            int delta = dx < 0 ? 1 : -1;
-                            float threshold = Math.max(dp(64), getWidth() * 0.20f);
-                            if (Math.abs(dx) > threshold && listener.canSwipe(delta)) {
+                    if (!flingHandled && currentScale <= 1.02f && listener != null) {
+                        if (touchMode == MODE_SWIPE_X) {
+                            float tx = e.getX() - downX;
+                            float threshold = Math.max(dp(72), getWidth() * 0.22f);
+                            int delta = tx < 0 ? 1 : -1;
+                            if (Math.abs(tx) > threshold && listener.canSwipe(delta)) {
                                 resetSwipeOffset(false);
                                 listener.onSwipe(delta);
-                                touchMode = MODE_NONE;
-                                dragging = false;
-                                break;
+                                return true;
                             }
-                        } else if (e.getActionMasked() == MotionEvent.ACTION_UP && touchMode == MODE_DISMISS_Y
-                                && listener != null && dy > dp(110)) {
-                            listener.onSwipeDownDismiss();
-                            touchMode = MODE_NONE;
-                            dragging = false;
-                            break;
+                        } else if (touchMode == MODE_DISMISS_Y) {
+                            float ty = e.getY() - downY;
+                            if (ty > Math.max(dp(96), getHeight() * 0.18f)) {
+                                listener.onSwipeDownDismiss();
+                                return true;
+                            }
                         }
-                        resetSwipeOffset(true);
                     }
-                    touchMode = MODE_NONE;
-                    dragging = false;
-                    break;
+                    resetSwipeOffset(true);
+                    return true;
             }
             return true;
         }

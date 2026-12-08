@@ -1,14 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="CameraTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#09090A</item>
-        <item name="android:colorAccent">#E8A838</item>
-        <item name="android:statusBarColor">#09090A</item>
-        <item name="android:navigationBarColor">#09090A</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#CBC5BC</item>
+        <item name="android:colorAccent">#E07824</item>
+        <item name="android:statusBarColor">#CBC5BC</item>
+        <item name="android:navigationBarColor">#C4BEB5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
     <style name="CameraPhoto" parent="CameraTheme">
+        <item name="android:windowBackground">#0B0B0C</item>
+        <item name="android:colorAccent">#E89B3C</item>
+        <item name="android:statusBarColor">#0B0B0C</item>
+        <item name="android:navigationBarColor">#0B0B0C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowIsFloating">false</item>
         <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
     </style>

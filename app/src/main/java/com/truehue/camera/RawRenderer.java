@@ -38,6 +38,7 @@ final class RawRenderer {
         float manualKelvin = 0f;
         float manualTint = 0f;
         float userEvBias = 0f;
+        float digitalZoom = 1f;
         float fallbackMeteredBiasEv = Float.NaN;
     }
 
@@ -253,11 +254,55 @@ final class RawRenderer {
             if (gainmapData != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 attachGainmap(output, gainmapData);
             }
+            if (options.digitalZoom > 1.005f) {
+                return applyDigitalZoomCrop(output, options.digitalZoom, useWideGamut);
+            }
             return output;
         } catch (RuntimeException | Error failure) {
             output.recycle();
             throw failure;
         }
+    }
+
+    private static Bitmap applyDigitalZoomCrop(Bitmap source, float zoom, boolean wideGamut) {
+        int w = source.getWidth(), h = source.getHeight();
+        int cropW = Math.max(64, Math.min(w, Math.round(w / zoom) & ~1));
+        int cropH = Math.max(64, Math.min(h, Math.round(h / zoom) & ~1));
+        int left = Math.max(0, (w - cropW) / 2);
+        int top = Math.max(0, (h - cropH) / 2);
+        Bitmap cropped = Bitmap.createBitmap(source, left, top, cropW, cropH);
+        if (cropped == source) return source;
+        if (wideGamut) {
+            cropped.setColorSpace(ColorSpace.get(ColorSpace.Named.DISPLAY_P3));
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && source.hasGainmap()) {
+            Gainmap srcGm = source.getGainmap();
+            if (srcGm != null && srcGm.getGainmapContents() != null) {
+                Bitmap gmBmp = srcGm.getGainmapContents();
+                int gw = gmBmp.getWidth(), gh = gmBmp.getHeight();
+                int gCropW = Math.max(8, Math.min(gw, Math.round(gw / zoom)));
+                int gCropH = Math.max(8, Math.min(gh, Math.round(gh / zoom)));
+                int gLeft = Math.max(0, (gw - gCropW) / 2);
+                int gTop = Math.max(0, (gh - gCropH) / 2);
+                Bitmap gmCropped = Bitmap.createBitmap(gmBmp, gLeft, gTop, gCropW, gCropH);
+                Gainmap dstGm = new Gainmap(gmCropped);
+                float[] rMin = srcGm.getRatioMin();
+                float[] rMax = srcGm.getRatioMax();
+                float[] gamma = srcGm.getGamma();
+                float[] eSdr = srcGm.getEpsilonSdr();
+                float[] eHdr = srcGm.getEpsilonHdr();
+                dstGm.setRatioMin(rMin[0], rMin[1], rMin[2]);
+                dstGm.setRatioMax(rMax[0], rMax[1], rMax[2]);
+                dstGm.setGamma(gamma[0], gamma[1], gamma[2]);
+                dstGm.setEpsilonSdr(eSdr[0], eSdr[1], eSdr[2]);
+                dstGm.setEpsilonHdr(eHdr[0], eHdr[1], eHdr[2]);
+                dstGm.setDisplayRatioForFullHdr(srcGm.getDisplayRatioForFullHdr());
+                dstGm.setMinDisplayRatioForHdrTransition(srcGm.getMinDisplayRatioForHdrTransition());
+                cropped.setGainmap(dstGm);
+            }
+        }
+        source.recycle();
+        return cropped;
     }
 
     private static void attachGainmap(Bitmap output, BayerPipeline.GainmapData data) {

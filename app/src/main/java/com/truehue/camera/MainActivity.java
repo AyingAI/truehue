@@ -1,6 +1,7 @@
 package com.truehue.camera;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.Dialog;
@@ -25,6 +26,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.GestureDetector;
@@ -32,8 +34,10 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.PathInterpolator;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -63,7 +67,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private SensorManager sensorManager;
     private Sensor accelerometer;
     private final float[] gravity = new float[3];
-    private boolean hasGravity;
+    private boolean hasGravity, hasMotionSample;
+    private float lastGx, lastGy, lastGz;
+    private long lastMotionMs;
+    private ValueAnimator splitRevealAnim;
 
     private Uri lastPhoto;
     private int lastPhotoLoadGeneration;
@@ -71,12 +78,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private int run, deviceRotation;
     private int stillFormat, stillWidth, stillHeight, previewWidth, previewHeight;
     private int currentLensMm;
+    private int mainLensMm = 23;
+    private float currentLensBaseFactor = 1f, currentZoomFactor = 1f, currentDigitalZoom = 1f;
+    private float pendingZoomAfterSwitch = -1f;
+    private long lastLensSwitchMs, pinchEndedMs;
+    private List<CameraInput.Lens> availableLenses = java.util.Collections.emptyList();
     private String selectedLens;
 
     private boolean sameFrame, keepDng, liveRaw, multiFrame, ultraHdr, showGrid, showHistogram;
-    private boolean showProInfo, guideShown;
+    private boolean showProInfo, shutterSound, titaniumChassis, guideShown;
     private boolean proofUnavailable, proofInFlight, waitingForProof, dialogOpen;
     private PhotoFilter filter;
+    private TactileEngine tactile;
+    private Bitmap latestLatentPreview;
     private Runnable unregisterTrayBack;
     private boolean compareBaseline; // Set only by the paired instrumented capture test.
     private float userEvBias, manualKelvin, manualTint;
@@ -121,13 +135,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
         showGrid = prefs.getBoolean("showGrid", true);
         showHistogram = prefs.getBoolean("showHistogram", false);
         showProInfo = prefs.getBoolean("showProInfo", false);
+        shutterSound = prefs.getBoolean("shutterSound", true);
+        titaniumChassis = prefs.getBoolean("titaniumChassis", true);
         guideShown = prefs.getBoolean("guideShown", false);
         filter = PhotoFilter.fromId(prefs.getString("photoFilter", null));
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setColorMode(ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
+        tactile = new TactileEngine(this);
         ui = new CameraScreen(this);
+        ui.setTactileEngine(tactile);
+        ui.setTitaniumChassis(titaniumChassis);
         setContentView(ui);
+        applySystemBarsTheme(titaniumChassis);
         ui.showThumbnail(null, false);
         ui.setShowGrid(showGrid);
         ui.overlay.setShowHistogram(showHistogram);
@@ -159,6 +179,30 @@ public final class MainActivity extends Activity implements SensorEventListener 
         ui.evCloseBtn.setOnClickListener(v -> setTrayOpen(CameraScreen.TRAY_LENS));
         ui.wbCloseBtn.setOnClickListener(v -> setTrayOpen(CameraScreen.TRAY_LENS));
         ui.evResetBtn.setOnClickListener(v -> applyUserEv(0f));
+        ui.zoomCloseBtn.setOnClickListener(v -> setTrayOpen(CameraScreen.TRAY_LENS));
+        ui.zoomResetBtn.setOnClickListener(v -> {
+            resetZoomToMain1x();
+            ui.scheduleZoomAutoCollapse();
+        });
+        ui.zoomRuler.setListeners(
+                factor -> applyContinuousZoom(factor, true, false),
+                ui::scheduleZoomAutoCollapse);
+        ui.lensBar.setHorizontalSlideCallbacks(
+                dragging -> {
+                    if (dragging) {
+                        if (!ready || isCapturing() || dialogOpen) return;
+                        setTrayOpen(CameraScreen.TRAY_ZOOM);
+                        ui.cancelZoomAutoCollapse();
+                        ui.zoomRuler.beginExternalDrag(currentZoomFactor);
+                    } else {
+                        ui.scheduleZoomAutoCollapse();
+                    }
+                },
+                deltaX -> {
+                    if (ui.activeTray() == CameraScreen.TRAY_ZOOM) {
+                        ui.zoomRuler.dragExternal(deltaX);
+                    }
+                });
 
         ui.evWheel.setOnValueChangeListener(this::applyUserEv);
         ui.wbWheel.setOnValueChangeListener(this::applyManualKelvin);
@@ -189,6 +233,26 @@ public final class MainActivity extends Activity implements SensorEventListener 
         });
 
         ui.setFilterOptions(filter, this::selectFilter);
+        ui.filterCompareBtn.setOnTouchListener((v, event) -> {
+            if (!ready || renderer == null || filter == PhotoFilter.ORIGINAL) return false;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    cancelSplitReveal();
+                    renderer.setFilterSplit(0.5f);
+                    ui.overlay.setFilterSplitLabels(true, filter.label);
+                    v.setBackground(ui.rounded(CameraScreen.ACCENT, 12, 0));
+                    ui.filterCompareBtn.setTextColor(CameraScreen.BG);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    ui.overlay.setFilterSplitLabels(false, "");
+                    v.setBackground(ui.rounded(CameraScreen.ELEVATED, 12, CameraScreen.LINE));
+                    ui.filterCompareBtn.setTextColor(CameraScreen.INK);
+                    animateSplitReveal(0.5f, 0f, 220);
+                    return true;
+            }
+            return false;
+        });
         ui.mode.setOnClickListener(v -> chooseMode());
         ui.modeBadge.setOnClickListener(v -> chooseMode());
         setupFinderGestures();
@@ -228,9 +292,28 @@ public final class MainActivity extends Activity implements SensorEventListener 
     }
 
     private void setupFinderGestures() {
+        ScaleGestureDetector scaleDetector = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override public boolean onScale(ScaleGestureDetector detector) {
+                        if (!ready || isCapturing() || dialogOpen || availableLenses.isEmpty()) return false;
+                        float next = currentZoomFactor * detector.getScaleFactor();
+                        applyContinuousZoom(next, ui.activeTray() == CameraScreen.TRAY_ZOOM, true);
+                        pinchEndedMs = android.os.SystemClock.uptimeMillis();
+                        return true;
+                    }
+
+                    @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                        pinchEndedMs = android.os.SystemClock.uptimeMillis();
+                        if (ui.activeTray() == CameraScreen.TRAY_ZOOM) {
+                            ui.scheduleZoomAutoCollapse();
+                        }
+                    }
+                });
+
         GestureDetector detector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 if (!ready || isCapturing() || dialogOpen || camera == null) return false;
+                if (android.os.SystemClock.uptimeMillis() - pinchEndedMs < 240) return false;
                 float vw = ui.viewport.getWidth(), vh = ui.viewport.getHeight();
                 if (vw <= 0 || vh <= 0) return false;
                 float nx = Math.max(0.05f, Math.min(0.95f, e.getX() / vw));
@@ -244,6 +327,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
             @Override public void onLongPress(MotionEvent e) {
                 if (!ready || isCapturing() || dialogOpen || camera == null) return;
+                if (android.os.SystemClock.uptimeMillis() - pinchEndedMs < 240) return;
                 float vw = ui.viewport.getWidth(), vh = ui.viewport.getHeight();
                 if (vw <= 0 || vh <= 0) return;
                 float nx = Math.max(0.05f, Math.min(0.95f, e.getX() / vw));
@@ -259,6 +343,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
             float downY, startEv;
             boolean draggingEv;
             @Override public boolean onTouch(View v, MotionEvent event) {
+                scaleDetector.onTouchEvent(event);
+                if (event.getPointerCount() > 1 || scaleDetector.isInProgress()) {
+                    if (draggingEv) ui.overlay.setDraggingEv(false, userEvBias);
+                    draggingEv = false;
+                    pinchEndedMs = android.os.SystemClock.uptimeMillis();
+                    return true;
+                }
                 detector.onTouchEvent(event);
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
@@ -268,6 +359,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         if (!ready || isCapturing() || dialogOpen) return false;
+                        if (android.os.SystemClock.uptimeMillis() - pinchEndedMs < 200) return true;
                         float dy = event.getY() - downY;
                         if (!draggingEv && Math.abs(dy) > ui.dp(22) && event.getPointerCount() == 1) {
                             draggingEv = true;
@@ -339,28 +431,55 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     @Override protected void onDestroy() {
         if (activeViewer != null) activeViewer.dismiss();
+        if (latestLatentPreview != null) {
+            latestLatentPreview.recycle();
+            latestLatentPreview = null;
+        }
+        if (tactile != null) tactile.release();
         super.onDestroy();
     }
 
     private void updateHorizonSensor() {
         if (sensorManager == null || accelerometer == null) return;
         sensorManager.unregisterListener(this);
-        if (foreground && showGrid) {
+        if (foreground) {
             hasGravity = false;
-            sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI);
+            hasMotionSample = false;
+            int rate = showGrid ? SensorManager.SENSOR_DELAY_UI : SensorManager.SENSOR_DELAY_NORMAL;
+            sensorManager.registerListener(this, accelerometer, rate);
         }
     }
 
     @Override public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
+        float gx = event.values[0], gy = event.values[1], gz = event.values[2];
+        if (hasMotionSample) {
+            float delta = Math.abs(gx - lastGx) + Math.abs(gy - lastGy) + Math.abs(gz - lastGz);
+            if (delta > 0.75f) {
+                lastMotionMs = SystemClock.uptimeMillis();
+                if (ui.rawPreview.getVisibility() == View.VISIBLE) {
+                    hideProof();
+                    if (!isCapturing() && !showingTransientStatus) setStatus();
+                }
+            }
+        }
+        lastGx = gx;
+        lastGy = gy;
+        lastGz = gz;
+        hasMotionSample = true;
+
         float alpha = hasGravity ? 0.18f : 1f;
-        gravity[0] += alpha * (event.values[0] - gravity[0]);
-        gravity[1] += alpha * (event.values[1] - gravity[1]);
-        gravity[2] += alpha * (event.values[2] - gravity[2]);
+        gravity[0] += alpha * (gx - gravity[0]);
+        gravity[1] += alpha * (gy - gravity[1]);
+        gravity[2] += alpha * (gz - gravity[2]);
         hasGravity = true;
-        float roll = (float) Math.toDegrees(Math.atan2(gravity[0], gravity[1]));
-        float pitch = (float) Math.toDegrees(Math.atan2(gravity[2], Math.hypot(gravity[0], gravity[1])));
-        ui.overlay.setHorizon(roll, pitch);
+        if (showGrid) {
+            float roll = (float) Math.toDegrees(Math.atan2(gravity[0], gravity[1]));
+            float pitch = (float) Math.toDegrees(Math.atan2(gravity[2], Math.hypot(gravity[0], gravity[1])));
+            ui.overlay.setHorizon(roll, pitch);
+        }
+        ui.setDeviceTilt(Math.max(-1f, Math.min(1f, gravity[0] / 9.81f)),
+                Math.max(-1f, Math.min(1f, gravity[1] / 9.81f)));
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -399,12 +518,41 @@ public final class MainActivity extends Activity implements SensorEventListener 
         camera = new CameraInput(this, new CameraInput.Listener() {
             @Override public void onLenses(List<CameraInput.Lens> lenses, String selected) {
                 if (session != run) return;
+                availableLenses = lenses;
+                mainLensMm = 23;
+                for (CameraInput.Lens l : lenses) {
+                    if ("主摄".equals(l.label) && l.equivalentMm > 0) {
+                        mainLensMm = l.equivalentMm;
+                        break;
+                    }
+                }
+                if (mainLensMm <= 0 && !lenses.isEmpty() && lenses.get(0).equivalentMm > 0) {
+                    mainLensMm = lenses.get(0).equivalentMm;
+                }
                 selectedLens = selected;
                 for (CameraInput.Lens l : lenses) {
-                    if (l.id.equals(selected)) currentLensMm = l.equivalentMm;
+                    if (l.id.equals(selected)) {
+                        currentLensMm = l.equivalentMm;
+                        currentLensBaseFactor = (float) Math.max(1, l.equivalentMm) / Math.max(1, mainLensMm);
+                        break;
+                    }
+                }
+                if (pendingZoomAfterSwitch < 0f) {
+                    currentZoomFactor = currentLensBaseFactor;
+                    currentDigitalZoom = 1f;
                 }
                 ui.setLenses(lenses, selected, lens -> {
-                    if (isCapturing() || !foreground || (lens.id.equals(selectedLens) && ready)) return;
+                    if (isCapturing() || !foreground) return;
+                    float lensBase = (float) Math.max(1, lens.equivalentMm) / Math.max(1, mainLensMm);
+                    if (lens.id.equals(selectedLens) && ready) {
+                        if (currentDigitalZoom > 1.01f) {
+                            applyContinuousZoom(lensBase, false, false);
+                        }
+                        return;
+                    }
+                    pendingZoomAfterSwitch = -1f;
+                    currentZoomFactor = lensBase;
+                    currentDigitalZoom = 1f;
                     selectedLens = lens.id;
                     currentLensMm = lens.equivalentMm;
                     applyUserEv(0f);
@@ -424,14 +572,29 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 stillHeight = photoH;
                 previewWidth = width;
                 previewHeight = height;
+                if (pendingZoomAfterSwitch > 0f) {
+                    float target = pendingZoomAfterSwitch;
+                    pendingZoomAfterSwitch = -1f;
+                    applyContinuousZoom(target, ui.activeTray() == CameraScreen.TRAY_ZOOM, false);
+                } else {
+                    currentDigitalZoom = 1f;
+                    renderer.setPreviewZoom(1f);
+                    int eqMm = currentLensMm > 0 ? currentLensMm : Math.max(1, Math.round(mainLensMm * currentZoomFactor));
+                    ui.updateZoomReadout(currentZoomFactor, eqMm, false);
+                }
                 displayMode();
                 refreshControls();
             }
 
             @Override public void onTelemetry(CameraInput.Telemetry t) {
                 if (session != run) return;
+                int prevK = latestTelemetry != null ? latestTelemetry.kelvin : 0;
                 latestTelemetry = t;
                 ui.updateTelemetry(t, highlightProtecting, userEvBias);
+                if (!showProInfo && !showingTransientStatus && ready && !isCapturing()
+                        && pendingSaves == 0 && t != null && Math.abs(t.kelvin - prevK) >= 150) {
+                    setStatus();
+                }
             }
 
             @Override public void onCameraError(String message) {
@@ -450,7 +613,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 renderer.setWhiteBalancePreview(manualKelvin, manualTint);
                 renderer.setHistogramEnabled(showHistogram);
                 refreshControls();
-                camera.open(input, selectedLens);
+                camera.open(input, selectedLens, multiFrame);
             }
 
             @Override public void onFrameReady() {
@@ -475,6 +638,12 @@ public final class MainActivity extends Activity implements SensorEventListener 
             @Override public void onHistogram(float[] bins, float clipFraction) {
                 if (session == run && showHistogram) {
                     ui.overlay.setHistogram(bins, clipFraction);
+                }
+            }
+
+            @Override public void onSceneLight(int ambientColor, int[] swatches) {
+                if (session == run && foreground) {
+                    ui.setSceneLight(ambientColor, swatches);
                 }
             }
 
@@ -506,6 +675,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
         activeCapture = null;
         ui.coverFinder();
+        cancelSplitReveal();
+        ui.overlay.setFilterSplitLabels(false, "");
         main.removeCallbacks(nextProof);
         main.removeCallbacks(clearStatus);
         showingTransientStatus = false;
@@ -558,22 +729,123 @@ public final class MainActivity extends Activity implements SensorEventListener 
         main.removeCallbacks(clearStatus);
         showingTransientStatus = true;
         ui.status.setText(text);
+        ui.refreshMetaVisibility();
         main.postDelayed(clearStatus, durationMs);
     }
 
     private void setStatus() {
         if (showingTransientStatus) return;
         if (pendingSaves > 0 && !isCapturing()) {
-            ui.status.setText(pendingSaves > 1 ? "正在冲洗 " + pendingSaves + " 张照片…" : "正在冲洗照片…");
+            ui.status.setText(pendingSaves > 1 ? "暗房显影 " + pendingSaves + " 张…" : "暗房显影中…");
         } else if (ui.activeTray() == CameraScreen.TRAY_FILTER) {
+            ui.status.setText("");
+        } else if (showProInfo) {
             ui.status.setText("");
         } else if (ui.rawPreview.getVisibility() == View.VISIBLE) {
             ui.status.setText("原彩预览中");
-        } else if (!showProInfo) {
-            ui.status.setText("轻点对焦 · 长按锁定 · 上下滑调亮度");
         } else {
-            ui.status.setText("");
+            ui.status.setText(ui.poeticLightMood());
         }
+        ui.refreshMetaVisibility();
+    }
+
+    private void applySystemBarsTheme(boolean titanium) {
+        android.view.Window w = getWindow();
+        int topColor = titanium ? 0xff141312 : 0xff0b0b0c;
+        int bottomColor = titanium ? 0xff121110 : 0xff0b0b0c;
+        w.setStatusBarColor(topColor);
+        w.setNavigationBarColor(bottomColor);
+        if (w.peekDecorView() == null) return;
+        android.view.WindowInsetsController ctrl = w.getInsetsController();
+        if (ctrl != null) {
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            ctrl.setSystemBarsAppearance(0, mask);
+        }
+    }
+
+    private void resetZoomToMain1x() {
+        CameraInput.Lens mainLens = null;
+        for (CameraInput.Lens l : availableLenses) {
+            if ("主摄".equals(l.label)) {
+                mainLens = l;
+                break;
+            }
+        }
+        float target = mainLens != null && mainLensMm > 0
+                ? (float) mainLens.equivalentMm / mainLensMm : 1f;
+        applyContinuousZoom(target, ui.activeTray() == CameraScreen.TRAY_ZOOM, false);
+    }
+
+    private void applyContinuousZoom(float targetFactor, boolean keepZoomTray, boolean showOverlayBadge) {
+        if (!ready || isCapturing() || availableLenses.isEmpty()) return;
+        float clamped = Math.max(ui.zoomRuler.minFactor(), Math.min(ui.zoomRuler.maxFactor(), targetFactor));
+        CameraInput.Lens bestLens = availableLenses.get(0);
+        for (CameraInput.Lens l : availableLenses) {
+            float f = (float) Math.max(1, l.equivalentMm) / Math.max(1, mainLensMm);
+            if (f <= clamped + 0.03f) {
+                bestLens = l;
+            }
+        }
+        if (bestLens != null && !bestLens.id.equals(selectedLens)) {
+            float bestBase = (float) Math.max(1, bestLens.equivalentMm) / Math.max(1, mainLensMm);
+            long now = android.os.SystemClock.uptimeMillis();
+            boolean crossedUp = clamped >= bestBase;
+            boolean crossedDown = clamped < currentLensBaseFactor - 0.05f;
+            if ((crossedUp || crossedDown) && now - lastLensSwitchMs > 220) {
+                lastLensSwitchMs = now;
+                pendingZoomAfterSwitch = clamped;
+                selectedLens = bestLens.id;
+                currentLensMm = bestLens.equivalentMm;
+                currentZoomFactor = clamped;
+                begin(bestLens.label);
+                if (keepZoomTray) {
+                    ui.openContinuousZoom(clamped, Math.max(1, Math.round(mainLensMm * clamped)));
+                }
+                return;
+            }
+        }
+        currentZoomFactor = clamped;
+        currentDigitalZoom = Math.max(1f, clamped / Math.max(0.1f, currentLensBaseFactor));
+        float maxHw = camera != null ? camera.maxZoomRatio() : 1f;
+        float hwZoom = Math.min(currentDigitalZoom, maxHw);
+        float glZoom = currentDigitalZoom / Math.max(1f, hwZoom);
+        if (camera != null) camera.setZoomRatio(hwZoom);
+        if (renderer != null) renderer.setPreviewZoom(glZoom);
+        int eqMm = Math.max(1, Math.round(mainLensMm * currentZoomFactor));
+        ui.updateZoomReadout(currentZoomFactor, eqMm, showOverlayBadge);
+        ui.updateActiveLensZoomLabel(selectedLens, currentZoomFactor, eqMm);
+        if (keepZoomTray) {
+            ui.zoomRuler.setValue(currentZoomFactor);
+        }
+        if (wantsProof() && !proofInFlight) {
+            proofUnavailable = false;
+            scheduleProof();
+        }
+    }
+
+    private void cancelSplitReveal() {
+        if (splitRevealAnim != null) {
+            splitRevealAnim.cancel();
+            splitRevealAnim = null;
+        }
+    }
+
+    private void animateSplitReveal(float from, float to, long durationMs) {
+        cancelSplitReveal();
+        if (renderer == null) return;
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            renderer.setFilterSplit(to);
+            return;
+        }
+        renderer.setFilterSplit(from);
+        splitRevealAnim = ValueAnimator.ofFloat(from, to);
+        splitRevealAnim.setDuration(durationMs);
+        splitRevealAnim.setInterpolator(new PathInterpolator(0.16f, 1f, 0.3f, 1f));
+        splitRevealAnim.addUpdateListener(a -> {
+            if (renderer != null) renderer.setFilterSplit((float) a.getAnimatedValue());
+        });
+        splitRevealAnim.start();
     }
 
     private void setTrayOpen(int tray) {
@@ -584,6 +856,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
         } else if (tray == CameraScreen.TRAY_LENS && unregisterTrayBack != null) {
             unregisterTrayBack.run();
             unregisterTrayBack = null;
+        }
+        if (tray != CameraScreen.TRAY_FILTER) {
+            cancelSplitReveal();
+            ui.overlay.setFilterSplitLabels(false, "");
+            if (renderer != null) renderer.setFilterSplit(0f);
         }
         ui.showTray(tray);
         ui.updateProChips(userEvBias, manualKelvin);
@@ -604,6 +881,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
         getPreferences(MODE_PRIVATE).edit().putString("photoFilter", filter.id).apply();
         ui.updateFilter(filter);
         renderer.setFilter(filter);
+        ui.overlay.setFilterSplitLabels(false, "");
+        if (selected != PhotoFilter.ORIGINAL) {
+            animateSplitReveal(1f, 0f, 480);
+        } else {
+            cancelSplitReveal();
+            renderer.setFilterSplit(0f);
+        }
         proofUnavailable = false;
         hideProof();
         setStatus();
@@ -662,14 +946,14 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
         body.addView(CameraPanels.section(ui, "3 步快速上手"));
         LinearLayout quickCard = CameraPanels.card(ui);
-        quickCard.addView(CameraPanels.guideItem(ui, "1. 切镜头：超广角 / 主摄 / 长焦",
-                "拍大风景选「超广角」，日常随手拍选「主摄」，想把远处拉近或拍特写选「长焦」。"));
+        quickCard.addView(CameraPanels.guideItem(ui, "1. 连续变焦与切镜头",
+                "轻点 0.8× / 1× / 2.6× 切换物理镜头；双指捏合画面或左右滑动变焦条，可平滑连续变焦。"));
         CameraPanels.divider(ui, quickCard);
         quickCard.addView(CameraPanels.guideItem(ui, "2. 轻点对焦 · 上下滑调亮度 · 长按锁定",
                 "点画面想拍清楚的地方；手指在画面上下滑可调亮暗；长按可锁定对焦与亮度。"));
         CameraPanels.divider(ui, quickCard);
-        quickCard.addView(CameraPanels.guideItem(ui, "3. 右下角选风格",
-                "提供原彩、光影、柔光、层次、黑白 5 种风格，取景时实时看到效果。"));
+        quickCard.addView(CameraPanels.guideItem(ui, "3. 右下角选风格 · 按住分屏对比",
+                "光影/柔光/层次/黑白各有清晰色调曲线标示；切换即见全屏扫过效果，按住「对比原彩」可左右实时分屏对比。"));
         body.addView(quickCard);
 
         body.addView(CameraPanels.section(ui, "顶部和底部按钮是什么意思？"));
@@ -759,6 +1043,18 @@ public final class MainActivity extends Activity implements SensorEventListener 
         histBox.setChecked(showHistogram);
         CameraPanels.divider(ui, finderCard);
         finderCard.addView(histBox);
+
+        CheckBox soundBox = new CheckBox(this);
+        CameraPanels.option(ui, soundBox, "快门轻音", "轻柔的镜间快门微声，静音模式自动关闭");
+        soundBox.setChecked(shutterSound);
+        CameraPanels.divider(ui, finderCard);
+        finderCard.addView(soundBox);
+
+        CheckBox chassisBox = new CheckBox(this);
+        CameraPanels.option(ui, chassisBox, "暗钛金属机身", "哈苏风格深枪灰钛金属质感；关闭切换为纯黑暗房");
+        chassisBox.setChecked(titaniumChassis);
+        CameraPanels.divider(ui, finderCard);
+        finderCard.addView(chassisBox);
         body.addView(finderCard);
 
         Runnable options = () -> {
@@ -779,19 +1075,28 @@ public final class MainActivity extends Activity implements SensorEventListener 
         main.removeCallbacks(nextProof);
         Dialog dialog = CameraPanels.sheet(ui, "拍摄设置", body);
         CameraPanels.sheetActions(ui, body, dialog, "取消", "完成", v -> {
+            boolean reopenForBuffers = false;
             if (ready) {
+                boolean prevMultiFrame = multiFrame;
                 sameFrame = preview.isChecked() && stillFormat != ImageFormat.UNKNOWN;
                 multiFrame = mfBox.isChecked();
                 liveRaw = proof.isChecked();
                 showProInfo = proInfoBox.isChecked();
                 showHistogram = histBox.isChecked();
+                shutterSound = soundBox.isChecked();
+                titaniumChassis = chassisBox.isChecked();
+                reopenForBuffers = (multiFrame != prevMultiFrame) && captureFormat() == ImageFormat.RAW_SENSOR;
                 getPreferences(MODE_PRIVATE).edit()
                         .putBoolean("sameFrame", sameFrame)
                         .putBoolean("multiFrame", multiFrame)
                         .putBoolean("liveRaw", liveRaw)
                         .putBoolean("showProInfo", showProInfo)
                         .putBoolean("showHistogram", showHistogram)
+                        .putBoolean("shutterSound", shutterSound)
+                        .putBoolean("titaniumChassis", titaniumChassis)
                         .apply();
+                ui.setTitaniumChassis(titaniumChassis);
+                applySystemBarsTheme(titaniumChassis);
                 ui.overlay.setShowHistogram(showHistogram);
                 ui.setProInfoVisible(showProInfo);
                 if (renderer != null) renderer.setHistogramEnabled(showHistogram);
@@ -802,6 +1107,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 refreshControls();
             }
             dialog.dismiss();
+            if (reopenForBuffers && foreground) begin();
         });
         dialog.setOnDismissListener(d -> {
             dialogOpen = false;
@@ -828,12 +1134,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     private boolean wantsProof() {
         return ready && foreground && !dialogOpen && !isCapturing() && pendingSaves == 0
-                && !proofUnavailable && liveRaw && captureFormat() == ImageFormat.RAW_SENSOR;
+                && !proofUnavailable && liveRaw && captureFormat() == ImageFormat.RAW_SENSOR
+                && SystemClock.uptimeMillis() - lastMotionMs >= 400L;
     }
 
     private void scheduleProof() {
         main.removeCallbacks(nextProof);
-        if (wantsProof() && !proofInFlight) main.postDelayed(nextProof, 240);
+        if (ready && foreground && !dialogOpen && !isCapturing() && pendingSaves == 0
+                && !proofUnavailable && liveRaw && captureFormat() == ImageFormat.RAW_SENSOR
+                && !proofInFlight) {
+            long sinceMotion = SystemClock.uptimeMillis() - lastMotionMs;
+            long delay = sinceMotion >= 400L ? 240L : (420L - sinceMotion);
+            main.postDelayed(nextProof, delay);
+        }
     }
 
     private void requestRawPreview() {
@@ -892,22 +1205,44 @@ public final class MainActivity extends Activity implements SensorEventListener 
         opt.manualKelvin = manualKelvin;
         opt.manualTint = manualTint;
         opt.userEvBias = userEvBias;
+        opt.digitalZoom = currentDigitalZoom;
         return opt;
     }
 
     private void pressShutter() {
         if (!ready || isCapturing() || pendingSaves >= 2 || dialogOpen) return;
-        ui.shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        if (tactile != null) {
+            tactile.shutterRelease(ui.shutter);
+            tactile.playLeafShutter(shutterSound);
+        } else {
+            ui.shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        }
         ui.shutterFeedback();
-        Capture capture = new Capture(run, captureFormat(), currentLensMm, filter);
+        int effectiveMm = currentDigitalZoom > 1.01f
+                ? Math.max(1, Math.round(currentLensMm * currentDigitalZoom)) : currentLensMm;
+        Capture capture = new Capture(run, captureFormat(), effectiveMm, filter);
         activeCapture = lastCapture = capture;
         pendingSaves++;
         ui.setGalleryProcessing(true);
+        if (renderer != null) {
+            renderer.captureLatentPreview(deviceRotation, filter, latent -> {
+                if (isDestroyed() || latent == null) return;
+                if (latestLatentPreview != null && latestLatentPreview != latent) {
+                    latestLatentPreview.recycle();
+                }
+                latestLatentPreview = latent;
+                if (pendingSaves > 0) {
+                    ui.startDarkroomDevelop(latent);
+                    if (activeViewer != null) activeViewer.onLatentPreview(latent);
+                }
+            });
+        }
         main.removeCallbacks(nextProof);
         main.removeCallbacks(clearStatus);
         showingTransientStatus = false;
         refreshControls();
         ui.status.setText("正在拍摄…");
+        ui.refreshMetaVisibility();
         if (proofInFlight) waitingForProof = true;
         else submitShutter(capture);
     }
@@ -1117,7 +1452,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         activeCapture = null;
         refreshControls();
         if (message == null) setStatus();
-        else ui.status.setText(message);
+        else {
+            ui.status.setText(message);
+            ui.refreshMetaVisibility();
+        }
     }
 
     private boolean finishCapture(Capture capture) {
@@ -1142,6 +1480,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 if (!isDestroyed()) {
                     lastPhoto = saved;
                     updateThumbnail(saved, foreground && currentSession);
+                    if (foreground && currentSession && tactile != null) {
+                        tactile.developComplete(ui.gallery);
+                    }
                 }
             }
             if (activeViewer != null) activeViewer.onPhotoSaved(saved, capture.stamp, pendingSaves > 0);
@@ -1220,7 +1561,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
         setTrayOpen(CameraScreen.TRAY_LENS);
         dialogOpen = true;
         main.removeCallbacks(nextProof);
-        activeViewer = PhotoViewer.open(this, ui, lastPhoto, pendingSaves > 0, new PhotoViewer.Host() {
+        Bitmap latent = pendingSaves > 0 ? latestLatentPreview : null;
+        activeViewer = PhotoViewer.open(this, ui, lastPhoto, pendingSaves > 0, latent, new PhotoViewer.Host() {
             @Override public void onShare(Uri uri) {
                 sharePhoto(uri);
             }
