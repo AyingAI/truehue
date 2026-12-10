@@ -197,7 +197,7 @@ final class OpticalMaterials {
                     canvas.drawRoundRect(island, r, r, gripShadow);
 
                     linePaint.setStrokeWidth(Math.max(1f, density * 1.0f));
-                    linePaint.setColor(0xff2a2622);
+                    linePaint.setColor(0xff26221e);
                     canvas.drawRoundRect(island, r, r, linePaint);
                 }
             }

@@ -103,8 +103,13 @@ public final class CameraInput {
     public void open(SurfaceTexture input, String lensId) { open(input, lensId, true); }
 
     public void open(SurfaceTexture input, String lensId, boolean allowBurst) {
+        open(input, lensId, allowBurst, 1f, 0f);
+    }
+
+    public void open(SurfaceTexture input, String lensId, boolean allowBurst,
+                     float initialZoomRatio, float initialUserEv) {
         close();
-        Run run = new Run(input, lensId, allowBurst);
+        Run run = new Run(input, lensId, allowBurst, initialZoomRatio, initialUserEv);
         current = run;
         WORKER.post(run::start);
     }
@@ -211,6 +216,7 @@ public final class CameraInput {
         Surface surface;
         final String requestedLens;
         final boolean allowBurst;
+        final float initialZoomRatio, initialUserEv;
         Lens lens;
         final List<Setup> setups = new ArrayList<>();
         int index;
@@ -219,7 +225,7 @@ public final class CameraInput {
         int guardSteps, userSteps, appliedSteps;
         float evStepValue = 1f / 6f, evMin = -2f, evMax = 2f;
         volatile float maxHwZoom = 1f;
-        float appliedZoomRatio = 1f;
+        float appliedZoomRatio = 1f, lastHwZoomSent = 1f;
         volatile boolean highlightProtected;
         volatile int latestIso;
         volatile long latestExposureNs;
@@ -229,10 +235,13 @@ public final class CameraInput {
         final Runnable resetAfTask = this::clearFocusLock;
         volatile boolean ended;
 
-        Run(SurfaceTexture input, String requestedLens, boolean allowBurst) {
+        Run(SurfaceTexture input, String requestedLens, boolean allowBurst,
+            float initialZoomRatio, float initialUserEv) {
             this.input = input;
             this.requestedLens = requestedLens;
             this.allowBurst = allowBurst;
+            this.initialZoomRatio = initialZoomRatio;
+            this.initialUserEv = initialUserEv;
         }
 
         int orientation() {
@@ -431,10 +440,35 @@ public final class CameraInput {
                 if (fpsRange != null) {
                     request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
                 }
-                Range<Float> zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                boolean allowHwZoom = selected != null && selected.physicalId == null
+                        && selected.format == ImageFormat.JPEG;
+                Range<Float> zoomRange = allowHwZoom
+                        ? characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
                 maxHwZoom = (zoomRange != null && zoomRange.getUpper() != null)
                         ? Math.max(1f, zoomRange.getUpper()) : 1f;
-                appliedZoomRatio = 1f;
+                appliedZoomRatio = Math.max(1f, initialZoomRatio);
+                lastHwZoomSent = 1f;
+                if (maxHwZoom > 1.005f) {
+                    float initZoom = Math.min(maxHwZoom, appliedZoomRatio);
+                    if (initZoom > 1.005f) {
+                        try {
+                            request.set(CaptureRequest.CONTROL_ZOOM_RATIO, initZoom);
+                            lastHwZoomSent = initZoom;
+                        } catch (RuntimeException ignored) {
+                            maxHwZoom = 1f;
+                        }
+                    }
+                }
+                updateUserEvSteps(initialUserEv);
+                if (userSteps != 0) {
+                    try {
+                        request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, userSteps);
+                        appliedSteps = userSteps;
+                    } catch (RuntimeException ignored) {
+                        userSteps = 0;
+                        appliedSteps = 0;
+                    }
+                }
                 setRepeating();
                 Setup configured = selected;
                 Log.i(TAG, "Configured lens=" + lens.id + " device=" + lens.deviceId
@@ -561,7 +595,7 @@ public final class CameraInput {
             applyExposureSteps();
         }
 
-        void setUserExposureEv(float ev) {
+        void updateUserEvSteps(float ev) {
             if (Math.abs(ev) < 0.02f) {
                 userSteps = 0;
             } else if (evStepValue > 0) {
@@ -569,6 +603,10 @@ public final class CameraInput {
                 int maxS = Math.round(evMax / evStepValue);
                 userSteps = Math.max(minS, Math.min(maxS, Math.round(ev / evStepValue)));
             }
+        }
+
+        void setUserExposureEv(float ev) {
+            updateUserEvSteps(ev);
             applyExposureSteps();
         }
 
@@ -588,16 +626,20 @@ public final class CameraInput {
         }
 
         void setZoomRatio(float ratio) {
-            float clamped = Math.max(1f, Math.min(maxHwZoom, ratio));
-            if (!active() || session == null || request == null
-                    || Math.abs(clamped - appliedZoomRatio) < 0.005f) {
+            appliedZoomRatio = Math.max(1f, ratio);
+            if (maxHwZoom <= 1.005f || !active() || session == null || request == null) {
+                return;
+            }
+            float clamped = Math.min(maxHwZoom, appliedZoomRatio);
+            if (Math.abs(clamped - lastHwZoomSent) < 0.005f) {
                 return;
             }
             try {
                 request.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped);
                 setRepeating();
-                appliedZoomRatio = clamped;
+                lastHwZoomSent = clamped;
             } catch (CameraAccessException | RuntimeException e) {
+                maxHwZoom = 1f;
                 Log.w(TAG, "Hardware zoom ratio unavailable for this lens", e);
             }
         }

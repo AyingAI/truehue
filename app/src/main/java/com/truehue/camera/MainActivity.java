@@ -34,6 +34,7 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
+import android.view.PixelCopy;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowManager;
@@ -96,8 +97,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private float userEvBias, manualKelvin, manualTint;
     private boolean highlightProtecting, showingTransientStatus;
     private CameraInput.Telemetry latestTelemetry;
-    private boolean foreground, ready;
-    private int pendingSaves;
+    private boolean foreground, ready, switchingLens;
+    private int pendingSaves, transitionToken;
     private Capture activeCapture, lastCapture;
 
     private static final class Capture {
@@ -295,7 +296,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         ScaleGestureDetector scaleDetector = new ScaleGestureDetector(this,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override public boolean onScale(ScaleGestureDetector detector) {
-                        if (!ready || isCapturing() || dialogOpen || availableLenses.isEmpty()) return false;
+                        if ((!ready && !switchingLens) || isCapturing() || dialogOpen || availableLenses.isEmpty()) return false;
                         float next = currentZoomFactor * detector.getScaleFactor();
                         applyContinuousZoom(next, ui.activeTray() == CameraScreen.TRAY_ZOOM, true);
                         pinchEndedMs = android.os.SystemClock.uptimeMillis();
@@ -484,12 +485,16 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
-    private void begin() { begin(null); }
+    private void begin() { begin(null, false, false); }
 
-    private void begin(String switchingTo) {
-        stopPreview();
+    private void begin(String switchingTo) { begin(switchingTo, false, false); }
+
+    private void begin(String switchingTo, boolean keepZoomTray, boolean keepTransition) {
+        stopPreview(keepZoomTray, keepTransition);
         if (!foreground) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            switchingLens = false;
+            ui.coverFinder();
             boolean tried = getPreferences(MODE_PRIVATE).getBoolean("asked", false);
             boolean useSettings = tried && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA);
             ui.status.setText("等待相机权限");
@@ -540,24 +545,12 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 if (pendingZoomAfterSwitch < 0f) {
                     currentZoomFactor = currentLensBaseFactor;
                     currentDigitalZoom = 1f;
+                } else {
+                    currentZoomFactor = pendingZoomAfterSwitch;
                 }
-                ui.setLenses(lenses, selected, lens -> {
-                    if (isCapturing() || !foreground) return;
-                    float lensBase = (float) Math.max(1, lens.equivalentMm) / Math.max(1, mainLensMm);
-                    if (lens.id.equals(selectedLens) && ready) {
-                        if (currentDigitalZoom > 1.01f) {
-                            applyContinuousZoom(lensBase, false, false);
-                        }
-                        return;
-                    }
-                    pendingZoomAfterSwitch = -1f;
-                    currentZoomFactor = lensBase;
-                    currentDigitalZoom = 1f;
-                    selectedLens = lens.id;
-                    currentLensMm = lens.equivalentMm;
-                    applyUserEv(0f);
-                    begin(lens.label);
-                });
+                int eqMm = Math.max(1, Math.round(mainLensMm * currentZoomFactor));
+                ui.updateZoomReadout(currentZoomFactor, eqMm, false);
+                ui.setLenses(lenses, selected, MainActivity.this::onLensPillTapped);
             }
 
             @Override public void onConfigured(int width, int height, int angle,
@@ -572,15 +565,25 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 stillHeight = photoH;
                 previewWidth = width;
                 previewHeight = height;
-                if (pendingZoomAfterSwitch > 0f) {
-                    float target = pendingZoomAfterSwitch;
-                    pendingZoomAfterSwitch = -1f;
-                    applyContinuousZoom(target, ui.activeTray() == CameraScreen.TRAY_ZOOM, false);
+                boolean wasSwitching = switchingLens;
+                float targetZoom = pendingZoomAfterSwitch > 0f ? pendingZoomAfterSwitch : currentZoomFactor;
+                if (wasSwitching || pendingZoomAfterSwitch > 0f) {
+                    currentZoomFactor = targetZoom;
+                    currentDigitalZoom = Math.max(1f, targetZoom / Math.max(0.1f, currentLensBaseFactor));
+                    float maxHw = camera.maxZoomRatio();
+                    float hwZoom = Math.min(currentDigitalZoom, maxHw);
+                    float glZoom = currentDigitalZoom / Math.max(1f, hwZoom);
+                    camera.setZoomRatio(currentDigitalZoom);
+                    renderer.setPreviewZoom(glZoom);
+                    int eqMm = Math.max(1, Math.round(mainLensMm * currentZoomFactor));
+                    ui.updateZoomReadout(currentZoomFactor, eqMm, false);
+                    ui.updateActiveLensZoomLabel(selectedLens, currentZoomFactor, eqMm);
                 } else {
                     currentDigitalZoom = 1f;
                     renderer.setPreviewZoom(1f);
                     int eqMm = currentLensMm > 0 ? currentLensMm : Math.max(1, Math.round(mainLensMm * currentZoomFactor));
                     ui.updateZoomReadout(currentZoomFactor, eqMm, false);
+                    ui.updateActiveLensZoomLabel(selectedLens, currentZoomFactor, eqMm);
                 }
                 displayMode();
                 refreshControls();
@@ -613,14 +616,26 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 renderer.setWhiteBalancePreview(manualKelvin, manualTint);
                 renderer.setHistogramEnabled(showHistogram);
                 refreshControls();
-                camera.open(input, selectedLens, multiFrame);
+                float initDigital = pendingZoomAfterSwitch > 0f && currentLensBaseFactor > 0f
+                        ? Math.max(1f, pendingZoomAfterSwitch / currentLensBaseFactor) : 1f;
+                renderer.setPreviewZoom(initDigital);
+                camera.open(input, selectedLens, multiFrame, initDigital, userEvBias);
             }
 
             @Override public void onFrameReady() {
                 if (session != run) return;
+                boolean wasSwitching = switchingLens;
+                switchingLens = false;
                 ready = true;
                 ui.showMessage("", "", null);
                 ui.revealFinder();
+                if (pendingZoomAfterSwitch > 0f) {
+                    float latest = pendingZoomAfterSwitch;
+                    pendingZoomAfterSwitch = -1f;
+                    if (wasSwitching) {
+                        applyContinuousZoom(latest, ui.activeTray() == CameraScreen.TRAY_ZOOM, false);
+                    }
+                }
                 setStatus();
                 refreshControls();
                 scheduleProof();
@@ -667,14 +682,20 @@ public final class MainActivity extends Activity implements SensorEventListener 
     }
 
     private void stopPreview() {
+        stopPreview(false, false);
+    }
+
+    private void stopPreview(boolean keepZoomTray, boolean keepTransition) {
         ++run;
+        ++transitionToken;
         ready = false;
+        if (!keepTransition) switchingLens = false;
         if (activeCapture != null && (waitingForProof || activeCapture.format == ImageFormat.UNKNOWN)) {
             finishCapture(activeCapture);
             notifyPendingSaveFinished();
         }
         activeCapture = null;
-        ui.coverFinder();
+        if (!keepTransition) ui.coverFinder();
         cancelSplitReveal();
         ui.overlay.setFilterSplitLabels(false, "");
         main.removeCallbacks(nextProof);
@@ -682,7 +703,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         showingTransientStatus = false;
         hideProof();
         proofUnavailable = proofInFlight = waitingForProof = false;
-        setTrayOpen(CameraScreen.TRAY_LENS);
+        if (!keepZoomTray) setTrayOpen(CameraScreen.TRAY_LENS);
         if (camera != null) camera.close();
         if (surface != null) {
             renderer.release();
@@ -706,7 +727,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
     }
 
     private void refreshControls() {
-        ui.controls(ready, isCapturing());
+        ui.controls(ready, isCapturing(), switchingLens);
         if (ready && !isCapturing() && pendingSaves >= 2) {
             ui.shutter.setEnabled(false);
             ui.shutter.setAlpha(0.55f);
@@ -777,9 +798,86 @@ public final class MainActivity extends Activity implements SensorEventListener 
         applyContinuousZoom(target, ui.activeTray() == CameraScreen.TRAY_ZOOM, false);
     }
 
+    private void onLensPillTapped(CameraInput.Lens lens) {
+        if (isCapturing() || !foreground) return;
+        float lensBase = (float) Math.max(1, lens.equivalentMm) / Math.max(1, mainLensMm);
+        if (lens.id.equals(selectedLens) && (ready || switchingLens)) {
+            if (currentDigitalZoom > 1.01f || switchingLens) {
+                applyContinuousZoom(lensBase, false, false);
+            }
+            return;
+        }
+        switchLensSmooth(lens, lensBase, false, true);
+    }
+
+    private void switchLensSmooth(CameraInput.Lens targetLens, float targetZoom, boolean keepZoomTray, boolean resetEv) {
+        int token = ++transitionToken;
+        boolean wasReady = ready;
+        boolean wasSwitching = switchingLens;
+        float anchorZoom = Math.max(0.1f, currentZoomFactor);
+        if (resetEv) applyUserEv(0f);
+        switchingLens = true;
+        ready = false;
+        pendingZoomAfterSwitch = targetZoom;
+        selectedLens = targetLens.id;
+        currentLensMm = targetLens.equivalentMm;
+        currentLensBaseFactor = (float) Math.max(1, targetLens.equivalentMm) / Math.max(1, mainLensMm);
+        currentZoomFactor = targetZoom;
+        currentDigitalZoom = Math.max(1f, targetZoom / Math.max(0.1f, currentLensBaseFactor));
+        int eqMm = Math.max(1, Math.round(mainLensMm * targetZoom));
+
+        main.removeCallbacks(nextProof);
+        hideProof();
+        proofUnavailable = false;
+        proofInFlight = false;
+        highlightProtecting = false;
+        ui.overlay.clearReticle();
+        ui.updateZoomReadout(targetZoom, eqMm, !keepZoomTray);
+        ui.updateActiveLensZoomLabel(selectedLens, targetZoom, eqMm);
+        if (keepZoomTray) ui.zoomRuler.setValue(targetZoom);
+        refreshControls();
+
+        if (wasReady && surface != null && surface.getWidth() > 1 && surface.getHeight() > 1
+                && surface.getHolder().getSurface().isValid()) {
+            int w = Math.max(2, surface.getWidth() / 2);
+            int h = Math.max(2, surface.getHeight() / 2);
+            Bitmap snap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            try {
+                PixelCopy.request(surface, snap, result -> {
+                    if (token != transitionToken || !foreground) {
+                        snap.recycle();
+                        return;
+                    }
+                    boolean hasSnap = result == PixelCopy.SUCCESS;
+                    if (hasSnap) {
+                        ui.showTransitionSnapshot(snap, anchorZoom);
+                        ui.scaleTransitionSnapshot(currentZoomFactor);
+                    } else {
+                        snap.recycle();
+                    }
+                    begin(targetLens.label, keepZoomTray, hasSnap);
+                }, main);
+                return;
+            } catch (IllegalArgumentException e) {
+                snap.recycle();
+            }
+        }
+        begin(targetLens.label, keepZoomTray, wasSwitching);
+    }
+
     private void applyContinuousZoom(float targetFactor, boolean keepZoomTray, boolean showOverlayBadge) {
-        if (!ready || isCapturing() || availableLenses.isEmpty()) return;
+        if ((!ready && !switchingLens) || isCapturing() || availableLenses.isEmpty()) return;
         float clamped = Math.max(ui.zoomRuler.minFactor(), Math.min(ui.zoomRuler.maxFactor(), targetFactor));
+        if (switchingLens) {
+            pendingZoomAfterSwitch = clamped;
+            currentZoomFactor = clamped;
+            ui.scaleTransitionSnapshot(clamped);
+            int eqMm = Math.max(1, Math.round(mainLensMm * currentZoomFactor));
+            ui.updateZoomReadout(currentZoomFactor, eqMm, showOverlayBadge);
+            ui.updateActiveLensZoomLabel(selectedLens, currentZoomFactor, eqMm);
+            if (keepZoomTray) ui.zoomRuler.setValue(currentZoomFactor);
+            return;
+        }
         CameraInput.Lens bestLens = availableLenses.get(0);
         for (CameraInput.Lens l : availableLenses) {
             float f = (float) Math.max(1, l.equivalentMm) / Math.max(1, mainLensMm);
@@ -791,17 +889,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
             float bestBase = (float) Math.max(1, bestLens.equivalentMm) / Math.max(1, mainLensMm);
             long now = android.os.SystemClock.uptimeMillis();
             boolean crossedUp = clamped >= bestBase;
-            boolean crossedDown = clamped < currentLensBaseFactor - 0.05f;
-            if ((crossedUp || crossedDown) && now - lastLensSwitchMs > 220) {
+            boolean crossedDown = clamped < currentLensBaseFactor * 0.94f;
+            if ((crossedUp || crossedDown) && now - lastLensSwitchMs > 320) {
                 lastLensSwitchMs = now;
-                pendingZoomAfterSwitch = clamped;
-                selectedLens = bestLens.id;
-                currentLensMm = bestLens.equivalentMm;
-                currentZoomFactor = clamped;
-                begin(bestLens.label);
-                if (keepZoomTray) {
-                    ui.openContinuousZoom(clamped, Math.max(1, Math.round(mainLensMm * clamped)));
-                }
+                switchLensSmooth(bestLens, clamped, keepZoomTray, false);
                 return;
             }
         }
@@ -810,7 +901,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         float maxHw = camera != null ? camera.maxZoomRatio() : 1f;
         float hwZoom = Math.min(currentDigitalZoom, maxHw);
         float glZoom = currentDigitalZoom / Math.max(1f, hwZoom);
-        if (camera != null) camera.setZoomRatio(hwZoom);
+        if (camera != null) camera.setZoomRatio(currentDigitalZoom);
         if (renderer != null) renderer.setPreviewZoom(glZoom);
         int eqMm = Math.max(1, Math.round(mainLensMm * currentZoomFactor));
         ui.updateZoomReadout(currentZoomFactor, eqMm, showOverlayBadge);
@@ -965,7 +1056,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 "额外保存约 20MB 的专业修图原文件（供电脑或专业修图软件后期）。日常发朋友圈不需要，建议关闭更省空间。"));
         CameraPanels.divider(ui, buttonsCard);
         buttonsCard.addView(CameraPanels.guideItem(ui, "亮度 / 色调",
-                "觉得太暗太亮就点「亮度」；室内发黄或偏蓝就点「色调」调冷暖。"));
+                "焦段条左侧的太阳图标可调画面亮暗；右侧的冷暖色圆标可调节画面偏冷或偏暖。"));
         CameraPanels.divider(ui, buttonsCard);
         buttonsCard.addView(CameraPanels.guideItem(ui, "九宫格与水平仪",
                 "显示构图参考线，画面中央水平线变黄说明手机拿端平了。"));
