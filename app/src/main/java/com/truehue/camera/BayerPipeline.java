@@ -404,7 +404,7 @@ final class BayerPipeline {
             float drGate = smoothStep((baseDr - 3.6f) / 2.2f);
             float backGate = smoothStep((backlightGap - 1.6f) / 1.8f);
             float sceneStrength = Math.max(drGate, backGate);
-            float maxLiftEv = ultra ? 0.60f : tele ? 0.86f : 0.84f;
+            float maxLiftEv = ultra ? 0.60f : 0.96f;
             shadowBoost = maxLiftEv * sceneStrength
                     * (1f - (ultra ? 0.85f : tele ? 0.72f : 0.62f) * noisy);
         }
@@ -964,10 +964,9 @@ final class BayerPipeline {
         final float invLogMaxRatio = 1f / log2f(maxGainRatio);
         byte[] gainPixels = opt.buildGainmap ? new byte[gw * gh] : null;
         PhotoFilter filter = opt.filter;
-        final boolean isMaster = filter == PhotoFilter.MASTER;
-        final float clarityGain = isMaster ? 0.22f
-                : filter == PhotoFilter.DETAIL ? 0.24f
-                : filter == PhotoFilter.SOFT ? 0.08f : 0.15f;
+        // All three tones start from the same development. Contrast belongs
+        // to the last step shared with preview, not to lens- or hue-specific edits.
+        final float clarityGain = 0.15f;
 
         final boolean wideGamut = opt.wideGamut;
         final float lumR = wideGamut ? LUM_R_P3 : LUM_R_SRGB;
@@ -982,7 +981,6 @@ final class BayerPipeline {
                 ? smoothStep((7.5f - opt.sceneEv) / 3.5f)
                 : smoothStep((0.25f - sceneStats.p50) / 0.18f);
         final float dimBoost = rawDim * (1f - 0.55f * smoothStep((effSlope - 4e-4f) / 1.2e-3f));
-        final float teleBoost = opt.equivalentMm >= 45f ? 0.05f : 0f;
 
         int stripRows = Math.min(height, STRIP_HEIGHT);
         int stripCount = (height + stripRows - 1) / stripRows;
@@ -1045,9 +1043,11 @@ final class BayerPipeline {
                             if (base > -0.15f) {
                                 newBase -= 0.30f * (base + 0.15f);
                             }
-                            if (shadowBoost > 0f && base > -6.0f && base < -2.2f) {
+                            if (shadowBoost > 0f && base > -6.0f && base < -1.8f) {
                                 float shadowRise = smoothStep((base + 6.0f) / 1.5f);
-                                float midFall = 1f - smoothStep((base + 3.6f) / 1.4f);
+                                // The fade must span more than 1.5 × maxLiftEv
+                                // to keep the local luminance response increasing.
+                                float midFall = 1f - smoothStep((base + 3.6f) / 1.8f);
                                 newBase += shadowBoost * shadowRise * midFall;
                             }
                             float noiseGate = smoothStep((lum - 0.014f) / 0.042f) * (1f - 0.55f * noisy);
@@ -1122,52 +1122,21 @@ final class BayerPipeline {
                                 }
                             }
 
-                            float aRot = aBase, bRot = bBase;
-                            if (cL > 0.012f) {
-                                float invC = 1f / cL;
-                                float cosH = aBase * invC;
-                                float sinH = bBase * invC;
-                                float redW = smoothStep((cosH * 0.94f + sinH * 0.34f - 0.65f) / 0.30f);
-                                float goldW = smoothStep((cosH * 0.53f + sinH * 0.85f - 0.65f) / 0.30f) * (1f - skin);
-                                float greenW = smoothStep((cosH * -0.50f + sinH * 0.866f - 0.60f) / 0.35f);
-                                float blueW = smoothStep((cosH * -0.37f + sinH * -0.93f - 0.65f) / 0.30f);
-
-                                float lGate = smoothStep((lTarget - 0.12f) / 0.14f)
-                                        * (1f - smoothStep((lTarget - 0.68f) / 0.20f));
-                                float cGate = smoothStep((cL - 0.012f) / 0.028f)
-                                        * (1f - smoothStep((cL - 0.17f) / 0.12f));
-                                float peakBrake = 1f - smoothStep((peakHdr - 0.68f) / 0.35f);
-                                float hueBoost = (isMaster ? 0.09f : 0.05f) * redW
-                                        + (isMaster ? 0.10f : 0.06f) * goldW
-                                        + (isMaster ? 0.07f : 0.04f) * greenW
-                                        + (isMaster ? 0.07f : 0.03f) * blueW;
-                                float boost = (0.14f + 0.07f * dimBoost + teleBoost + hueBoost)
-                                        * lGate * cGate * peakBrake * (1f - 0.50f * skin);
-                                cTarget = Math.max(0f, cTarget * (1f + boost));
-
-                                float midC = smoothStep((cL - 0.025f) / 0.045f)
-                                        * smoothStep((lTarget - 0.16f) / 0.12f)
-                                        * (1f - smoothStep((lTarget - 0.75f) / 0.18f));
-                                if (midC > 0f) {
-                                    float lDelta = (isMaster ? 0.022f : 0.014f) * goldW * (1f - smoothStep((lTarget - 0.45f) / 0.20f))
-                                            + (isMaster ? 0.016f : 0.010f) * greenW * (1f - smoothStep((lTarget - 0.48f) / 0.20f))
-                                            - (isMaster ? 0.028f : 0.014f) * blueW
-                                            - (isMaster ? 0.014f : 0.008f) * redW * smoothStep((cL - 0.08f) / 0.06f);
-                                    lTarget = Math.max(0.001f, Math.min(0.9999f, lTarget + lDelta * midC));
-
-                                    if (greenW > 0f) {
-                                        float rad = (isMaster ? 0.085f : 0.050f) * greenW * midC;
-                                        float cs = 1f - 0.5f * rad * rad;
-                                        aRot = aBase * cs - bBase * rad;
-                                        bRot = aBase * rad + bBase * cs;
-                                    }
-                                }
+                            // A small, hue-independent recovery in low light only.
+                            // Preserve the calibrated hue, especially across lens changes.
+                            if (dimBoost > 0f && cL > .012f) {
+                                float lGate = smoothStep((lTarget - .12f) / .14f)
+                                        * (1f - smoothStep((lTarget - .68f) / .20f));
+                                float cGate = smoothStep((cL - .012f) / .028f)
+                                        * (1f - smoothStep((cL - .17f) / .12f));
+                                float peakBrake = 1f - smoothStep((peakHdr - .68f) / .35f);
+                                cTarget *= 1f + .05f * dimBoost * lGate * cGate * peakBrake * (1f - .50f * skin);
                             }
 
                             float baseMag = (float) Math.sqrt(aBase * aBase + bBase * bBase);
                             float scaleC = baseMag > 1e-6f ? cTarget / baseMag : 0f;
-                            float aT = aRot * scaleC;
-                            float bT = bRot * scaleC;
+                            float aT = aBase * scaleC;
+                            float bT = bBase * scaleC;
 
                             oklabToRgb(lTarget, aT, bT, fromLms, rgbOut);
                             if (rgbOut[0] < 0f || rgbOut[1] < 0f || rgbOut[2] < 0f
@@ -1488,7 +1457,7 @@ final class BayerPipeline {
     private static float opticalFilmic(float x) {
         if (x <= 0f) return 0f;
         if (x >= FILMIC_MAX) {
-            return 1f - 0.016f / (1f + 0.875f * (x - FILMIC_MAX));
+            return 1f - 0.002f / (1f + 0.25f * (x - FILMIC_MAX));
         }
         float idx = x * TONE_RESOLUTION;
         int i = (int) idx;

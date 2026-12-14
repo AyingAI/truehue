@@ -86,14 +86,23 @@ final class PhotoViewer {
     private final List<PhotoStore.PhotoEntry> photos = new ArrayList<>();
     private final Set<Uri> excluded = new HashSet<>();
     private final LruCache<Uri, Bitmap> fullCache = new LruCache<>(3);
-    private final LruCache<Uri, int[]> paletteCache = new LruCache<>(24);
-    private final LruCache<Uri, Bitmap> thumbCache = new LruCache<Uri, Bitmap>(12 * 1024) {
-        @Override protected int sizeOf(Uri key, Bitmap value) {
-            return Math.max(1, value.getAllocationByteCount() / 1024);
+    private final LruCache<Uri, TrueHuePrintCard.Samples> paletteCache = new LruCache<>(24);
+    private static final class Thumbnail {
+        final Bitmap bitmap;
+        final int requested;
+        Thumbnail(Bitmap bitmap, int requested) {
+            this.bitmap = bitmap;
+            this.requested = requested;
+        }
+    }
+
+    private final LruCache<Uri, Thumbnail> thumbCache = new LruCache<Uri, Thumbnail>(12 * 1024) {
+        @Override protected int sizeOf(Uri key, Thumbnail value) {
+            return Math.max(1, value.bitmap.getAllocationByteCount() / 1024);
         }
     };
 
-    private Dialog dialog;
+    private Dialog dialog, cardSheet;
     private Runnable unregisterBack;
     private LinearLayout singleLayer, gridLayer, header, bottomDock, filmstripRow;
     private TextView titleView, timeView, modePill, hdrPill, exifView, loadingText, gridCountView;
@@ -106,13 +115,19 @@ final class PhotoViewer {
     private GridAdapter gridAdapter;
 
     private int currentIndex = -1;
-    private int loadGen;
+    private volatile int loadGen;
+    // Keep just the latest 1440px software copy for the colour card. A
+    // hardware-backed full-size viewer image cannot be sampled directly.
+    private final LruCache<Uri, Bitmap> colorSource = new LruCache<>(1);
+    private final LruCache<Uri, PhotoStore.PhotoMeta> metaCache = new LruCache<>(24);
     private int filmstripStart;
     private Uri displayedUri, loadingUri, pendingRevealUri;
     private TextView shareButton, printButton, deleteButton, openGalleryButton;
     private PhotoStore.PhotoEntry pageAnchor;
     private boolean loadingPage, hasMore = true;
     private boolean pendingSave;
+    private long latestSavedTime = Long.MIN_VALUE;
+    private Uri latestSavedUri;
     private Bitmap latentPreview;
     private ValueAnimator bloomAnim;
     private boolean showingGrid;
@@ -186,8 +201,8 @@ final class PhotoViewer {
 
         if (initialUri != null) {
             photos.add(new PhotoStore.PhotoEntry(initialUri, null, 0L));
-            currentIndex = 0;
-            showIndex(0, 0);
+            if (pendingSave) updateHeaderEmpty();
+            else showIndex(0, 0);
         } else {
             updateHeaderEmpty();
         }
@@ -306,15 +321,15 @@ final class PhotoViewer {
         bottomDock.addView(divider, new LinearLayout.LayoutParams(-1, Math.max(1, ui.dp(0.75f))));
 
         swatchBar = new SwatchBarView(activity);
-        swatchBar.setVisibility(View.GONE);
-        swatchBar.setContentDescription("本色现场色票，点击生成色票印样");
+        swatchBar.setVisibility(View.INVISIBLE);
+        swatchBar.setContentDescription("查看色卡和色号");
         swatchBar.setOnClickListener(v -> {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry != null) showPrintCardSheet(entry);
         });
-        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(ui.dp(176), ui.dp(22));
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(ui.dp(192), ui.dp(48));
         swLp.gravity = Gravity.CENTER_HORIZONTAL;
-        swLp.topMargin = ui.dp(8);
+        swLp.topMargin = ui.dp(2);
         bottomDock.addView(swatchBar, swLp);
 
         exifView = ui.label("", 12, CameraScreen.MUTED);
@@ -323,7 +338,7 @@ final class PhotoViewer {
         exifView.setMaxLines(1);
         exifView.setEllipsize(TextUtils.TruncateAt.END);
         exifView.setPadding(ui.dp(16), ui.dp(6), ui.dp(16), ui.dp(4));
-        exifView.setVisibility(View.GONE);
+        exifView.setVisibility(View.INVISIBLE);
         bottomDock.addView(exifView, new LinearLayout.LayoutParams(-1, -2));
 
         filmstripScroll = new HorizontalScrollView(activity);
@@ -353,11 +368,11 @@ final class PhotoViewer {
         shareLp.setMarginEnd(ui.dp(6));
         actionRow.addView(shareButton, shareLp);
 
-        printButton = iconActionButton(CameraScreen.Mark.GALLERY, "色票印样", v -> {
+        printButton = iconActionButton(CameraScreen.Mark.GALLERY, "色卡", v -> {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry != null) showPrintCardSheet(entry);
         });
-        printButton.setContentDescription("生成色票印样卡片");
+        printButton.setContentDescription("查看色卡和色号");
         LinearLayout.LayoutParams printLp = new LinearLayout.LayoutParams(-2, -2);
         printLp.setMarginEnd(ui.dp(6));
         actionRow.addView(printButton, printLp);
@@ -514,10 +529,12 @@ final class PhotoViewer {
             photos.add(new PhotoStore.PhotoEntry(uri, takenAt, takenAt));
             photos.sort(NEWEST_FIRST);
         }
-        boolean followNewest = !userNavigated && photos.get(0).uri.equals(uri);
-        if (followNewest) pendingRevealUri = uri;
-        updateLibrarySelection(followNewest ? uri : selected == null ? null : selected.uri, 0,
-                followNewest && selected != null ? -1 : 0);
+        if (takenAt >= latestSavedTime) {
+            latestSavedTime = takenAt;
+            latestSavedUri = uri;
+        }
+        if (!userNavigated && !morePending) pendingRevealUri = latestSavedUri;
+        updateLibrarySelection(userNavigated && selected != null ? selected.uri : latestSavedUri, 0, 0);
     }
 
     void onPendingSaveFinished() {
@@ -525,7 +542,12 @@ final class PhotoViewer {
         pendingSave = false;
         latentPreview = null;
         if (darkroomStage != null) darkroomStage.setActive(false);
-        updateCountersAndTime();
+        if (!userNavigated && currentIndex < 0) {
+            Toast.makeText(activity, "有照片未能保存", Toast.LENGTH_SHORT).show();
+            updateLibrarySelection(null, 0, 0);
+        } else {
+            updateCountersAndTime();
+        }
         closeIfEmpty();
     }
 
@@ -567,6 +589,13 @@ final class PhotoViewer {
     }
 
     private void updateLibrarySelection(Uri selectedUri, int fallbackIndex, int slideDir) {
+        // Entering immediately after the shutter must not expose share/delete
+        // actions for the previous shot. Explicit grid navigation still works.
+        if (pendingSave && !userNavigated) {
+            updateGrid();
+            updateHeaderEmpty();
+            return;
+        }
         int target = indexOfUri(selectedUri);
         if (target < 0 && !photos.isEmpty()) target = Math.min(fallbackIndex, photos.size() - 1);
         currentIndex = target;
@@ -610,7 +639,8 @@ final class PhotoViewer {
         timeView.setVisibility(pendingSave ? View.VISIBLE : View.GONE);
         modePill.setVisibility(View.GONE);
         hdrPill.setVisibility(View.GONE);
-        exifView.setVisibility(View.GONE);
+        exifView.setVisibility(View.INVISIBLE);
+        swatchBar.setVisibility(View.INVISIBLE);
         loadingText.setText(pendingSave ? "暗房显影中 · 正在还原现场光色…" : "暂无照片");
         loadingText.setTextColor(pendingSave ? CameraScreen.ACCENT : CameraScreen.MUTED);
         darkroomStage.setVisibility(pendingSave ? View.VISIBLE : View.GONE);
@@ -652,111 +682,127 @@ final class PhotoViewer {
         Bitmap cached = fullCache.get(entry.uri);
         loadingUri = cached == null ? entry.uri : null;
         if (cached != null) {
-            darkroomStage.setActive(false);
-            loadingOverlay.setVisibility(View.GONE);
-            photoView.setImageBitmap(cached);
-            photoView.playSlideIn(slideDir);
-            setDisplayedUri(entry.uri);
-            if (entry.uri.equals(pendingRevealUri)) {
-                pendingRevealUri = null;
-                playDarkroomReveal();
-            }
+            displayPhoto(entry.uri, cached, slideDir);
         } else {
             setDisplayedUri(null);
             photoView.setImageDrawable(null);
             photoView.resetTransform();
-            boolean developingNow = pendingSave && (index == 0 || latentPreview != null);
-            loadingText.setText(developingNow ? "暗房显影中 · 正在还原现场光色…" : "正在加载…");
-            loadingText.setTextColor(developingNow ? CameraScreen.ACCENT : CameraScreen.MUTED);
-            darkroomStage.setVisibility(View.VISIBLE);
-            darkroomStage.setActive(true);
-            loadingOverlay.setVisibility(View.VISIBLE);
+            boolean reveal = entry.uri.equals(pendingRevealUri) && darkroomStage.active;
+            if (!reveal) {
+                darkroomStage.setVisibility(View.GONE);
+                darkroomStage.setActive(false);
+                loadingOverlay.setVisibility(View.GONE);
+                loadingText.setText("正在加载…");
+                loadingText.setTextColor(CameraScreen.MUTED);
+                // Avoid a flash of loading text when the next image is already close.
+                main.postDelayed(() -> {
+                    if (!dismissed && gen == loadGen && entry.uri.equals(loadingUri)) {
+                        loadingOverlay.setVisibility(View.VISIBLE);
+                    }
+                }, 120);
+            }
         }
 
         modePill.setVisibility(View.GONE);
         hdrPill.setVisibility(View.GONE);
-        exifView.setVisibility(View.GONE);
-        int[] cachedPalette = paletteCache.get(entry.uri);
+        exifView.setVisibility(View.INVISIBLE);
+        TrueHuePrintCard.Samples cachedPalette = paletteCache.get(entry.uri);
         if (cachedPalette != null) {
             swatchBar.setSwatches(cachedPalette);
             swatchBar.setVisibility(View.VISIBLE);
         } else {
-            swatchBar.setVisibility(View.GONE);
+            swatchBar.setVisibility(View.INVISIBLE);
         }
+        PhotoStore.PhotoMeta knownMeta = metaCache.get(entry.uri);
+        if (knownMeta != null) applyMeta(knownMeta);
 
         final int maxEdge = Math.max(1280, Math.max(ui.getWidth(), ui.getHeight()));
         final Context appCtx = activity.getApplicationContext();
         LOADER.execute(() -> {
-            Bitmap loaded = cached;
-            IOException error = null;
-            if (loaded == null) {
+            if (dismissed || gen != loadGen) return;
+            if (cached == null) {
                 try {
-                    loaded = PhotoStore.read(appCtx, entry.uri, maxEdge);
+                    Bitmap loaded = PhotoStore.read(appCtx, entry.uri, maxEdge);
+                    // Let the user see the photo before a second decode, EXIF
+                    // queries and palette clustering. Keep the stage size fixed.
+                    main.post(() -> {
+                        if (!showing(gen, entry.uri)) return;
+                        loadingUri = null;
+                        fullCache.put(entry.uri, loaded);
+                        displayPhoto(entry.uri, loaded, slideDir);
+                    });
                 } catch (IOException | RuntimeException ex) {
-                    error = ex instanceof IOException ? (IOException) ex : new IOException(ex);
-                }
-            }
-            PhotoStore.PhotoMeta meta = PhotoStore.readMeta(appCtx, entry.uri);
-            int[] palette = cachedPalette;
-            if (palette == null && loaded != null && error == null) {
-                try {
-                    Bitmap sw = TrueHuePrintCard.loadSoftwarePhoto(appCtx, entry.uri, 96);
-                    palette = TrueHuePrintCard.extractPalette(sw, 5);
-                    sw.recycle();
-                } catch (IOException | RuntimeException ignored) {
-                    palette = null;
-                }
-            }
-            Bitmap finalLoaded = loaded;
-            IOException finalError = error;
-            int[] finalPalette = palette;
-            main.post(() -> {
-                if (dismissed || gen != loadGen) return;
-                PhotoStore.PhotoEntry selected = currentEntry();
-                if (selected == null || !entry.uri.equals(selected.uri)) return;
-                loadingUri = null;
-                if (finalLoaded == null || finalError != null) {
-                    darkroomStage.setActive(false);
-                    loadingOverlay.setVisibility(View.GONE);
-                    handleUnreadableEntry(entry);
+                    main.post(() -> {
+                        if (!showing(gen, entry.uri)) return;
+                        loadingUri = null;
+                        darkroomStage.setActive(false);
+                        loadingOverlay.setVisibility(View.GONE);
+                        handleUnreadableEntry(entry);
+                    });
                     return;
                 }
-                if (cached == null) {
-                    fullCache.put(entry.uri, finalLoaded);
-                    darkroomStage.setActive(false);
-                    loadingOverlay.setVisibility(View.GONE);
-                    photoView.setImageBitmap(finalLoaded);
-                    photoView.playSlideIn(slideDir);
-                    setDisplayedUri(entry.uri);
-                    if (entry.uri.equals(pendingRevealUri)) {
-                        pendingRevealUri = null;
-                        playDarkroomReveal();
-                    }
+            }
+            if (dismissed || gen != loadGen) return;
+            if (cachedPalette == null) {
+                try {
+                    Bitmap sw = TrueHuePrintCard.loadSoftwarePhoto(appCtx, entry.uri, 1440);
+                    if (dismissed || gen != loadGen) return;
+                    TrueHuePrintCard.Samples palette = TrueHuePrintCard.extractPalette(sw,
+                            PhotoStore.pickedPoint(appCtx, entry.uri));
+                    main.post(() -> {
+                        if (!showing(gen, entry.uri)) return;
+                        colorSource.put(entry.uri, sw);
+                        paletteCache.put(entry.uri, palette);
+                        swatchBar.setSwatches(palette);
+                        swatchBar.setVisibility(View.VISIBLE);
+                    });
+                } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
+                    // The photo remains usable if sampling it failed.
                 }
-                if (finalPalette != null) {
-                    paletteCache.put(entry.uri, finalPalette);
-                    swatchBar.setSwatches(finalPalette);
-                    swatchBar.setVisibility(View.VISIBLE);
+            }
+            if (dismissed || gen != loadGen) return;
+            PhotoStore.PhotoMeta meta = knownMeta != null ? knownMeta : PhotoStore.readMeta(appCtx, entry.uri);
+            main.post(() -> {
+                if (!showing(gen, entry.uri)) return;
+                if (meta != null && knownMeta == null) {
+                    metaCache.put(entry.uri, meta);
+                    applyMeta(meta);
                 }
-                applyMeta(meta);
-                preloadNeighbor(currentIndex - 1, maxEdge, appCtx);
-                preloadNeighbor(currentIndex + 1, maxEdge, appCtx);
+                preloadNeighbor(currentIndex - 1, maxEdge, appCtx, gen);
+                preloadNeighbor(currentIndex + 1, maxEdge, appCtx, gen);
             });
         });
     }
 
-    private void preloadNeighbor(int index, int maxEdge, Context appCtx) {
+    private boolean showing(int gen, Uri uri) {
+        PhotoStore.PhotoEntry selected = currentEntry();
+        return !dismissed && gen == loadGen && selected != null && uri.equals(selected.uri);
+    }
+
+    private void displayPhoto(Uri uri, Bitmap image, int slideDir) {
+        darkroomStage.setActive(false);
+        loadingOverlay.setVisibility(View.GONE);
+        photoView.setImageBitmap(image);
+        photoView.playSlideIn(slideDir);
+        setDisplayedUri(uri);
+        if (uri.equals(pendingRevealUri)) {
+            pendingRevealUri = null;
+            playDarkroomReveal();
+        }
+    }
+
+    private void preloadNeighbor(int index, int maxEdge, Context appCtx, int gen) {
         if (index < 0 || index >= photos.size()) return;
         Uri uri = photos.get(index).uri;
         if (fullCache.get(uri) != null) return;
         LOADER.execute(() -> {
-            if (dismissed || fullCache.get(uri) != null) return;
+            if (dismissed || gen != loadGen || fullCache.get(uri) != null) return;
             try {
                 Bitmap bmp = PhotoStore.read(appCtx, uri, maxEdge);
                 main.post(() -> {
-                    if (!dismissed) fullCache.put(uri, bmp);
+                    if (!dismissed && gen == loadGen) fullCache.put(uri, bmp);
                 });
-            } catch (IOException | RuntimeException ignored) {
+            } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
                 // Neighbor preload failure is harmless.
             }
         });
@@ -764,10 +810,12 @@ final class PhotoViewer {
 
     private void applyMeta(PhotoStore.PhotoMeta meta) {
         if (meta == null) return;
-        modePill.setText(meta.modeLabel);
+        modePill.setText(meta.hasDng ? "JPG + RAW" : "JPG");
+        modePill.setContentDescription(meta.hasDng ? "照片与 RAW 底片（DNG）" : "JPEG 照片");
         modePill.setVisibility(View.VISIBLE);
         hdrPill.setVisibility(meta.ultraHdr ? View.VISIBLE : View.GONE);
-        StringBuilder bar = new StringBuilder(meta.look);
+        StringBuilder bar = new StringBuilder(meta.modeLabel);
+        if (!meta.modeLabel.equals(meta.look)) bar.append(" · ").append(meta.look);
         if (!meta.summary.isEmpty()) bar.append(" · ").append(meta.summary);
         exifView.setText(bar.toString());
         exifView.setVisibility(View.VISIBLE);
@@ -779,6 +827,9 @@ final class PhotoViewer {
         excluded.add(uri);
         if (removed >= 0) photos.remove(removed);
         fullCache.remove(uri);
+        colorSource.remove(uri);
+        paletteCache.remove(uri);
+        metaCache.remove(uri);
         thumbCache.remove(uri);
         updateLibrarySelection(selected == null ? null : selected.uri, Math.max(0, removed), 0);
         if (removed == 0) reportNewest();
@@ -834,9 +885,9 @@ final class PhotoViewer {
             lp.setMargins(margin, 0, margin, 0);
             filmstripRow.addView(cell, lp);
 
-            Bitmap cached = thumbCache.get(entry.uri);
+            Thumbnail cached = thumbCache.get(entry.uri);
             if (cached != null) {
-                thumb.setImageBitmap(cached);
+                thumb.setImageBitmap(cached.bitmap);
             } else {
                 THUMB_LOADER.execute(() -> loadThumbInto(appCtx, entry.uri, thumbPx, thumb));
             }
@@ -865,11 +916,17 @@ final class PhotoViewer {
     private void loadThumbInto(Context appCtx, Uri uri, int sizePx, ImageView target) {
         if (dismissed) return;
         try {
-            Bitmap bmp = PhotoStore.readThumbnail(appCtx, uri, sizePx);
+            Thumbnail cached = thumbCache.get(uri);
+            Thumbnail loaded = cached != null && cached.requested >= sizePx ? cached
+                    : new Thumbnail(PhotoStore.readThumbnail(appCtx, uri, sizePx), sizePx);
             main.post(() -> {
-                if (dismissed) return;
-                thumbCache.put(uri, bmp);
-                if (uri.equals(target.getTag())) target.setImageBitmap(bmp);
+                if (dismissed || excluded.contains(uri)) return;
+                Thumbnail current = thumbCache.get(uri);
+                if (current == null || current.requested < loaded.requested) {
+                    thumbCache.put(uri, loaded);
+                    current = loaded;
+                }
+                if (uri.equals(target.getTag())) target.setImageBitmap(current.bitmap);
             });
         } catch (IOException | RuntimeException ignored) {
             // Leave tile blank if thumbnail unreadable.
@@ -938,7 +995,7 @@ final class PhotoViewer {
             host.onShare(entry.uri);
         });
         CameraPanels.divider(ui, card);
-        addSheetRow(card, "生成色票印样", v -> {
+        addSheetRow(card, "查看色卡", v -> {
             sheet.dismiss();
             showPrintCardSheet(entry);
         });
@@ -990,6 +1047,7 @@ final class PhotoViewer {
     }
 
     private void showPrintCardSheet(PhotoStore.PhotoEntry entry) {
+        if (dismissed || cardSheet != null) return;
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -999,15 +1057,34 @@ final class PhotoViewer {
         preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setBackground(ui.rounded(CameraScreen.BG, 12, CameraScreen.LINE));
         preview.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
-        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(-1, ui.dp(320));
+        int previewHeight = Math.min(ui.dp(300), Math.max(ui.dp(180), Math.round(ui.getHeight() * .36f)));
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(-1, previewHeight);
         pvLp.topMargin = ui.dp(6);
         body.addView(preview, pvLp);
 
-        TextView statusNote = ui.label("正在从原片提取现场光色…", 12, CameraScreen.MUTED);
-        statusNote.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams snLp = new LinearLayout.LayoutParams(-1, -2);
-        snLp.topMargin = ui.dp(8);
-        body.addView(statusNote, snLp);
+        LinearLayout pair = new LinearLayout(activity);
+        pair.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pairLp = new LinearLayout.LayoutParams(-1, -2);
+        pairLp.topMargin = ui.dp(10);
+        body.addView(pair, pairLp);
+        LinearLayout codeHeader = new LinearLayout(activity);
+        codeHeader.setGravity(Gravity.CENTER_VERTICAL);
+        body.addView(codeHeader, new LinearLayout.LayoutParams(-1, -2));
+        TextView statusNote = ui.label("正在提取成片色号…", 12, 0xffc2beb7);
+        codeHeader.addView(statusNote, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView copyAll = ui.label("复制全部", 13, CameraScreen.INK);
+        copyAll.setGravity(Gravity.CENTER);
+        copyAll.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        copyAll.setMinHeight(ui.dp(48));
+        copyAll.setFocusable(true);
+        copyAll.setBackground(ui.ripple(8));
+        copyAll.setContentDescription("复制全部五个 HEX 色号，每行一个");
+        copyAll.setVisibility(View.INVISIBLE);
+        codeHeader.addView(copyAll, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout strip = new LinearLayout(activity);
+        strip.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        strip.setMinimumHeight(ui.dp(60));
+        body.addView(strip, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout styleRow = new LinearLayout(activity);
         styleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1019,7 +1096,7 @@ final class PhotoViewer {
         TextView lightPaperBtn = ui.label("暖白宣纸", 12, CameraScreen.BG);
         lightPaperBtn.setGravity(Gravity.CENTER);
         lightPaperBtn.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
-        lightPaperBtn.setMinHeight(ui.dp(40));
+        lightPaperBtn.setMinHeight(ui.dp(48));
         lightPaperBtn.setBackground(ui.rounded(CameraScreen.ACCENT, 14, 0));
         lightPaperBtn.setFocusable(true);
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, -2, 1);
@@ -1029,7 +1106,7 @@ final class PhotoViewer {
         TextView darkPaperBtn = ui.label("暗房炭黑", 12, CameraScreen.INK);
         darkPaperBtn.setGravity(Gravity.CENTER);
         darkPaperBtn.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
-        darkPaperBtn.setMinHeight(ui.dp(40));
+        darkPaperBtn.setMinHeight(ui.dp(48));
         darkPaperBtn.setBackground(ui.rounded(CameraScreen.ELEVATED, 14, CameraScreen.LINE));
         darkPaperBtn.setFocusable(true);
         styleRow.addView(darkPaperBtn, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1040,145 +1117,185 @@ final class PhotoViewer {
         fLp.topMargin = ui.dp(14);
         body.addView(footer, fLp);
 
-        final boolean[] darkMode = {false};
-        final Bitmap[] sourceRef = {null};
-        final Bitmap[] cardRef = {null};
-        final PhotoStore.PhotoMeta[] metaRef = {null};
-        final int[][] paletteRef = {null};
-        final boolean[] sheetClosed = {false};
-
-        TextView saveCardBtn = CameraPanels.button(ui, "保存印样", false, null);
+        TextView saveCardBtn = CameraPanels.button(ui, "保存色卡", false, null);
         saveCardBtn.setEnabled(false);
         saveCardBtn.setAlpha(0.45f);
         LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(0, -2, 1);
         scLp.setMarginEnd(ui.dp(10));
         footer.addView(saveCardBtn, scLp);
 
-        TextView shareCardBtn = CameraPanels.button(ui, "分享印样", true, null);
+        TextView shareCardBtn = CameraPanels.button(ui, "分享色卡", true, null);
         shareCardBtn.setEnabled(false);
         shareCardBtn.setAlpha(0.45f);
         footer.addView(shareCardBtn, new LinearLayout.LayoutParams(0, -2, 1));
 
-        Runnable renderPreview = () -> {
-            if (sheetClosed[0] || sourceRef[0] == null) return;
-            Bitmap rendered = TrueHuePrintCard.renderCard(sourceRef[0], metaRef[0], entry.takenAt, paletteRef[0], darkMode[0]);
-            if (cardRef[0] != null) cardRef[0].recycle();
-            cardRef[0] = rendered;
-            preview.setImageBitmap(rendered);
-        };
+        Context appCtx = activity.getApplicationContext();
+        Dialog sheet = CameraPanels.sheet(ui, "本色色卡", body);
+        cardSheet = sheet;
 
-        Runnable updatePaperButtons = () -> {
-            lightPaperBtn.setTextColor(darkMode[0] ? CameraScreen.INK : CameraScreen.BG);
-            lightPaperBtn.setBackground(ui.rounded(darkMode[0] ? CameraScreen.ELEVATED : CameraScreen.ACCENT,
-                    14, darkMode[0] ? CameraScreen.LINE : 0));
-            darkPaperBtn.setTextColor(darkMode[0] ? CameraScreen.BG : CameraScreen.INK);
-            darkPaperBtn.setBackground(ui.rounded(darkMode[0] ? CameraScreen.ACCENT : CameraScreen.ELEVATED,
-                    14, darkMode[0] ? 0 : CameraScreen.LINE));
-        };
+        // Copying colour codes does not depend on decoding or rendering the
+        // printable image. Only the latest paper selection may become exportable.
+        class CardPreview {
+            volatile int revision;
+            boolean dark, exporting;
+            Bitmap source, card;
+            PhotoStore.PhotoMeta meta;
+            TrueHuePrintCard.Samples samples;
 
-        lightPaperBtn.setOnClickListener(v -> {
-            if (!darkMode[0]) return;
-            darkMode[0] = false;
-            updatePaperButtons.run();
-            renderPreview.run();
-        });
-        darkPaperBtn.setOnClickListener(v -> {
-            if (darkMode[0]) return;
-            darkMode[0] = true;
-            updatePaperButtons.run();
-            renderPreview.run();
-        });
+            boolean open() {
+                return !dismissed && cardSheet == sheet && sheet.isShowing();
+            }
 
-        saveCardBtn.setOnClickListener(v -> {
-            Bitmap card = cardRef[0];
-            if (card == null) return;
-            saveCardBtn.setEnabled(false);
-            Context appCtx = activity.getApplicationContext();
-            LOADER.execute(() -> {
-                try {
-                    TrueHuePrintCard.saveToPictures(appCtx, card, entry.takenAt);
-                    main.post(() -> {
-                        if (!sheetClosed[0]) saveCardBtn.setEnabled(true);
-                        Toast.makeText(activity, "印样已保存到 Pictures/TrueHue", Toast.LENGTH_SHORT).show();
-                    });
-                } catch (IOException | RuntimeException e) {
-                    main.post(() -> {
-                        if (!sheetClosed[0]) saveCardBtn.setEnabled(true);
-                        Toast.makeText(activity, "保存印样失败", Toast.LENGTH_SHORT).show();
-                    });
+            void showCodes(TrueHuePrintCard.Samples palette) {
+                if (samples == palette) return;
+                samples = palette;
+                statusNote.setText("sRGB · 点色票复制 HEX");
+                if (samples.selected >= 0) {
+                    ColorCodeBar.bindPair(ui, pair, PhotoStore.pickedPreview(appCtx, entry.uri),
+                            samples.colors[samples.selected]);
+                    if (pair.getChildCount() > 0) {
+                        pair.setVisibility(View.VISIBLE);
+                        statusNote.setText("成片五色 · sRGB");
+                        copyAll.setText("复制五色");
+                    }
                 }
-            });
-        });
+                ColorCodeBar.bindSwatches(ui, strip, samples);
+                copyAll.setOnClickListener(v -> ColorCodeBar.copy(v, ScenePalette.hexLines(palette.colors)));
+                copyAll.setVisibility(View.VISIBLE);
+            }
 
-        shareCardBtn.setOnClickListener(v -> {
-            Bitmap card = cardRef[0];
-            if (card == null) return;
-            shareCardBtn.setEnabled(false);
-            Context appCtx = activity.getApplicationContext();
-            LOADER.execute(() -> {
-                try {
-                    Uri shareUri = TrueHuePrintCard.writeForShare(appCtx, card);
-                    main.post(() -> {
-                        if (!sheetClosed[0]) shareCardBtn.setEnabled(true);
-                        try {
-                            Intent intent = new Intent(Intent.ACTION_SEND)
-                                    .setType("image/jpeg")
-                                    .putExtra(Intent.EXTRA_STREAM, shareUri)
+            void updateButtons() {
+                boolean enabled = card != null && !exporting;
+                saveCardBtn.setEnabled(enabled);
+                shareCardBtn.setEnabled(enabled);
+                saveCardBtn.setAlpha(enabled ? 1f : .45f);
+                shareCardBtn.setAlpha(enabled ? 1f : .45f);
+                lightPaperBtn.setEnabled(!exporting);
+                darkPaperBtn.setEnabled(!exporting);
+            }
+
+            void selectPaper(boolean black) {
+                if (exporting || (dark == black && card != null)) return;
+                dark = black;
+                for (TextView paper : new TextView[]{lightPaperBtn, darkPaperBtn}) {
+                    boolean active = (paper == darkPaperBtn) == dark;
+                    paper.setSelected(active);
+                    paper.setTextColor(active ? CameraScreen.BG : CameraScreen.INK);
+                    paper.setBackground(ui.rounded(active ? CameraScreen.ACCENT : CameraScreen.ELEVATED,
+                            14, active ? 0 : CameraScreen.LINE));
+                }
+                render();
+            }
+
+            void render() {
+                if (source == null || !open()) return;
+                int version = ++revision;
+                Bitmap photo = source;
+                boolean black = dark;
+                TrueHuePrintCard.Samples colors = samples;
+                PhotoStore.PhotoMeta info = meta;
+                card = null;
+                updateButtons();
+                LOADER.execute(() -> {
+                    if (dismissed || version != revision) return;
+                    try {
+                        Bitmap result = TrueHuePrintCard.renderCard(photo, info, entry.takenAt, colors, black);
+                        main.post(() -> {
+                            if (!open() || version != revision) return;
+                            card = result;
+                            preview.setImageBitmap(result);
+                            updateButtons();
+                        });
+                    } catch (RuntimeException | OutOfMemoryError error) {
+                        main.post(() -> {
+                            if (!open() || version != revision) return;
+                            preview.setImageDrawable(null);
+                            Toast.makeText(appCtx, "色卡生成失败，点纸张重试", Toast.LENGTH_SHORT).show();
+                        });
+                    }
+                });
+            }
+
+            void export(boolean share) {
+                if (card == null || exporting || !open()) return;
+                exporting = true;
+                updateButtons();
+                Bitmap result = card;
+                LOADER.execute(() -> {
+                    try {
+                        Uri uri = share ? TrueHuePrintCard.writeForShare(appCtx, result)
+                                : TrueHuePrintCard.saveToPictures(appCtx, result, entry.takenAt);
+                        main.post(() -> {
+                            if (!share) Toast.makeText(appCtx, "色卡已保存到相册", Toast.LENGTH_SHORT).show();
+                            if (!open()) return;
+                            exporting = false;
+                            updateButtons();
+                            if (!share || activity.isFinishing() || activity.isDestroyed()) return;
+                            Intent intent = new Intent(Intent.ACTION_SEND).setType("image/jpeg")
+                                    .putExtra(Intent.EXTRA_STREAM, uri)
                                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                            activity.startActivity(Intent.createChooser(intent, "分享色票印样"));
-                        } catch (ActivityNotFoundException e) {
-                            Toast.makeText(activity, "没有找到可用于分享的应用", Toast.LENGTH_SHORT).show();
-                        }
-                    });
-                } catch (IOException | RuntimeException e) {
-                    main.post(() -> {
-                        if (!sheetClosed[0]) shareCardBtn.setEnabled(true);
-                        Toast.makeText(activity, "生成分享印样失败", Toast.LENGTH_SHORT).show();
-                    });
-                }
-            });
-        });
+                            try {
+                                activity.startActivity(Intent.createChooser(intent, "分享色卡"));
+                            } catch (ActivityNotFoundException e) {
+                                Toast.makeText(appCtx, "没有找到可用于分享的应用", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    } catch (IOException | RuntimeException | OutOfMemoryError error) {
+                        main.post(() -> {
+                            if (!open()) return;
+                            exporting = false;
+                            updateButtons();
+                            Toast.makeText(appCtx, share ? "分享色卡失败" : "保存色卡失败", Toast.LENGTH_SHORT).show();
+                        });
+                    }
+                });
+            }
+        }
 
-        Dialog sheet = CameraPanels.sheet(ui, "本色 · 色票印样", body);
+        CardPreview state = new CardPreview();
+        lightPaperBtn.setSelected(true);
+        lightPaperBtn.setOnClickListener(v -> state.selectPaper(false));
+        darkPaperBtn.setOnClickListener(v -> state.selectPaper(true));
+        saveCardBtn.setOnClickListener(v -> state.export(false));
+        shareCardBtn.setOnClickListener(v -> state.export(true));
         sheet.setOnDismissListener(d -> {
-            sheetClosed[0] = true;
+            ++state.revision;
+            if (cardSheet == sheet) cardSheet = null;
             preview.setImageDrawable(null);
-            if (cardRef[0] != null) {
-                cardRef[0].recycle();
-                cardRef[0] = null;
-            }
-            if (sourceRef[0] != null) {
-                sourceRef[0].recycle();
-                sourceRef[0] = null;
-            }
+            // The cache, renderer or an active export may still reference these.
+            state.card = state.source = null;
         });
+        TrueHuePrintCard.Samples cachedSamples = paletteCache.get(entry.uri);
+        if (cachedSamples != null) state.showCodes(cachedSamples);
         sheet.show();
         CameraPanels.fitSheet(sheet, ui);
 
-        Context appCtx = activity.getApplicationContext();
+        Bitmap cachedSource = colorSource.get(entry.uri);
+        PhotoStore.PhotoMeta cachedMeta = metaCache.get(entry.uri);
         LOADER.execute(() -> {
+            if (dismissed || state.revision != 0) return;
             try {
-                Bitmap sw = TrueHuePrintCard.loadSoftwarePhoto(appCtx, entry.uri, 1440);
-                PhotoStore.PhotoMeta meta = PhotoStore.readMeta(appCtx, entry.uri);
-                int[] palette = TrueHuePrintCard.extractPalette(sw, 5);
-                main.post(() -> {
-                    if (sheetClosed[0] || dismissed) {
-                        sw.recycle();
-                        return;
-                    }
-                    sourceRef[0] = sw;
-                    metaRef[0] = meta;
-                    paletteRef[0] = palette;
-                    statusNote.setText("已从照片真实像素提取 5 枚现场光色色票");
-                    saveCardBtn.setEnabled(true);
-                    saveCardBtn.setAlpha(1f);
-                    shareCardBtn.setEnabled(true);
-                    shareCardBtn.setAlpha(1f);
-                    renderPreview.run();
+                Bitmap sw = cachedSource != null ? cachedSource
+                        : TrueHuePrintCard.loadSoftwarePhoto(appCtx, entry.uri, 1440);
+                TrueHuePrintCard.Samples palette = cachedSamples != null ? cachedSamples
+                        : TrueHuePrintCard.extractPalette(sw, PhotoStore.pickedPoint(appCtx, entry.uri));
+                if (cachedSamples == null) main.post(() -> {
+                    if (!state.open()) return;
+                    paletteCache.put(entry.uri, palette);
+                    state.showCodes(palette);
                 });
-            } catch (IOException | RuntimeException e) {
+                PhotoStore.PhotoMeta meta = cachedMeta != null ? cachedMeta : PhotoStore.readMeta(appCtx, entry.uri);
                 main.post(() -> {
-                    if (!sheetClosed[0]) statusNote.setText("无法生成色票印样");
+                    if (!state.open()) return;
+                    colorSource.put(entry.uri, sw);
+                    if (meta != null) metaCache.put(entry.uri, meta);
+                    state.source = sw;
+                    state.meta = meta;
+                    state.render();
+                });
+            } catch (IOException | RuntimeException | OutOfMemoryError error) {
+                main.post(() -> {
+                    if (state.open()) statusNote.setText(state.samples == null ? "无法读取照片" : "预览不可用，仍可复制色号");
                 });
             }
         });
@@ -1201,6 +1318,7 @@ final class PhotoViewer {
 
     private void cleanup() {
         dismissed = true;
+        if (cardSheet != null) cardSheet.dismiss();
         if (bloomAnim != null) {
             bloomAnim.cancel();
             bloomAnim = null;
@@ -1213,6 +1331,9 @@ final class PhotoViewer {
         if (photoView != null) photoView.setImageDrawable(null);
         filmstripRow.removeAllViews();
         fullCache.evictAll();
+        colorSource.evictAll();
+        paletteCache.evictAll();
+        metaCache.evictAll();
         thumbCache.evictAll();
         host.onDismiss();
     }
@@ -1254,12 +1375,14 @@ final class PhotoViewer {
             cell.setPadding(pad, pad, pad, pad);
             frameIndex.setText(String.format(Locale.ROOT, "%02dA", position + 1));
             image.setTag(entry.uri);
-            Bitmap cached = thumbCache.get(entry.uri);
-            if (cached != null) {
-                image.setImageBitmap(cached);
-            } else {
-                image.setImageDrawable(null);
-                THUMB_LOADER.execute(() -> loadThumbInto(activity.getApplicationContext(), entry.uri, ui.dp(180), image));
+            Thumbnail cached = thumbCache.get(entry.uri);
+            // Show the filmstrip proxy immediately, then resolve the larger grid
+            // tile. A late small thumbnail may never replace the sharper one.
+            if (cached != null) image.setImageBitmap(cached.bitmap);
+            else image.setImageDrawable(null);
+            int edge = Math.max(ui.dp(96), Math.min(ui.dp(180), ui.getWidth() / 3));
+            if (cached == null || cached.requested < edge) {
+                THUMB_LOADER.execute(() -> loadThumbInto(activity.getApplicationContext(), entry.uri, edge, image));
             }
             return cell;
         }
@@ -1379,9 +1502,12 @@ final class PhotoViewer {
             setFocusable(true);
         }
 
-        void setSwatches(int[] swatches) {
-            if (swatches == null || swatches.length < 5) return;
-            System.arraycopy(swatches, 0, colors, 0, 5);
+        private int selected = -1;
+
+        void setSwatches(TrueHuePrintCard.Samples swatches) {
+            System.arraycopy(swatches.colors, 0, colors, 0, 5);
+            selected = swatches.selected;
+            setContentDescription(selected < 0 ? "查看本色色卡" : "第 " + (selected + 1) + " 枚是拾取的颜色，查看本色色卡");
             hasColors = true;
             invalidate();
         }
@@ -1392,10 +1518,10 @@ final class PhotoViewer {
             if (w <= 0 || h <= 0) return;
             float gap = ui.dp(6);
             float cellW = (w - gap * 4f) / 5f;
-            float padY = ui.dp(4);
+            float padY = ui.dp(11);
             for (int i = 0; i < 5; i++) {
                 float x = i * (cellW + gap);
-                pill.set(x, padY, x + cellW, h - padY);
+                pill.set(x, padY, x + cellW, h - padY - (i == selected ? 0 : ui.dp(6)));
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(colors[i]);
                 canvas.drawRoundRect(pill, ui.dp(3), ui.dp(3), paint);

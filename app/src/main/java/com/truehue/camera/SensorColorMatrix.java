@@ -52,8 +52,15 @@ final class SensorColorMatrix {
     private SensorColorMatrix() {}
 
     static float previewWarmth(float kelvin) {
-        if (kelvin < 2000f) return 0f;
-        float miredShift = 1_000_000f / 5500f - 1_000_000f / kelvin;
+        return previewWarmth(kelvin, 5500f);
+    }
+
+    static float previewWarmth(float kelvin, float sceneKelvin) {
+        if (!Float.isFinite(kelvin) || kelvin < 2000f) return 0f;
+        // Camera2 preview is already auto-balanced. An absolute RAW setting
+        // warms or cools it relative to the camera's current white estimate.
+        if (!(sceneKelvin >= 2000f && sceneKelvin <= 15000f)) sceneKelvin = 5500f;
+        float miredShift = 1_000_000f / sceneKelvin - 1_000_000f / kelvin;
         return Math.max(-0.32f, Math.min(0.32f, miredShift * 0.0014f));
     }
 
@@ -365,17 +372,22 @@ final class SensorColorMatrix {
 
     private static float[] locusUv(float T) {
         double t = Math.max(2000.0, Math.min(15000.0, T));
-        double x, y;
-        if (t >= 4000.0) {
-            if (t <= 7000.0) {
-                x = -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063;
-            } else {
-                x = -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040;
-            }
-            y = -3.000 * x * x + 2.870 * x - 0.275;
-        } else {
+        // The tungsten and daylight approximations disagree at 4000 K.
+        // Join them smoothly so moving the dial or crossing that ambient
+        // temperature does not introduce a one-frame white-balance step.
+        double x = 0, y = 0;
+        if (t < 4400.0) {
             x = -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910;
             y = -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683;
+        }
+        if (t > 3600.0) {
+            double daylightX = t <= 7000.0
+                    ? -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063
+                    : -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040;
+            double daylightY = -3.000 * daylightX * daylightX + 2.870 * daylightX - 0.275;
+            double blend = smoothStep((float) ((t - 3600.0) / 800.0));
+            x += blend * (daylightX - x);
+            y += blend * (daylightY - y);
         }
         return uvFromXyz(new float[]{(float) (x / y), 1f, (float) ((1.0 - x - y) / y)});
     }

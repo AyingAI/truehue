@@ -1,16 +1,13 @@
 package com.truehue.camera;
 
-/** Subtle optical color profiles in linear sRGB. Shared by live viewfinder and RAW development. */
+/** Three positions on one contrast control. A single gain preserves linear RGB ratios. */
 enum PhotoFilter {
-    ORIGINAL("original", "原彩", "忠实还原肉眼所见的光影与色彩", "Original color", 0f, 0f, 0f, 0f, false, false),
-    MASTER("master", "光影", "哈苏风格立体光影与浓郁色彩，明暗通透有质感", "Master light", .045f, -.065f, 0f, .10f, false, true),
-    SOFT("soft", "柔光", "柔和亮部过渡，适合窗光与人像", "Soft light", -.11f, .04f, .09f, 0f, false, false),
-    DETAIL("detail", "层次", "强化明暗立体感，适合建筑与木纹", "Defined tones", .045f, -.11f, 0f, .03f, false, false),
-    MONO("mono", "黑白", "经典黑白胶片感，纯粹记录光影层次", "Monochrome", .03f, -.13f, 1f, 0f, true, false);
+    SOFT("soft", "柔光", "光线太硬", "提亮阴影，压低亮部", "Soft light", .52f, -.16f),
+    ORIGINAL("original", "原彩", "日常记录", "保留现场的明暗和冷暖", "Original color", 0f, 0f),
+    CONTRAST("contrast", "光影", "画面偏灰", "加深阴影，提亮亮部", "Light and shade", -.40f, .12f);
 
-    final String id, label, description, exif;
-    final float highlights, shadows, desaturation, vibrance;
-    final boolean monochrome, masterLook;
+    final String id, label, use, description, exif;
+    final float shadows, highlights;
 
     private static final int[] ENCODE = new int[8193];
     private static final float[] DECODE = new float[256];
@@ -26,28 +23,53 @@ enum PhotoFilter {
         }
     }
 
-    PhotoFilter(String id, String label, String description, String exif,
-                float highlights, float shadows, float desaturation, float vibrance,
-                boolean monochrome, boolean masterLook) {
+    PhotoFilter(String id, String label, String use, String description, String exif,
+                float shadows, float highlights) {
         this.id = id;
         this.label = label;
+        this.use = use;
         this.description = description;
         this.exif = exif;
-        this.highlights = highlights;
         this.shadows = shadows;
-        this.desaturation = desaturation;
-        this.vibrance = vibrance;
-        this.monochrome = monochrome;
-        this.masterLook = masterLook;
+        this.highlights = highlights;
     }
 
     static PhotoFilter fromId(String id) {
+        if ("master".equals(id) || "detail".equals(id)) return CONTRAST;
         for (PhotoFilter filter : values()) if (filter.id.equals(id)) return filter;
         return ORIGINAL;
     }
 
+    // Old photos describe the actual processing at capture time, even for retired looks.
+    static String labelForExif(String desc) {
+        if (desc != null) {
+            if (desc.contains("Defined tones")) return "层次";
+            if (desc.contains("Monochrome")) return "黑白";
+            if (desc.contains("Master light")) return "光影";
+            for (PhotoFilter f : values()) if (desc.contains(f.exif)) return f.label;
+        }
+        return ORIGINAL.label;
+    }
+
     int apply(int argb) {
-        return encode(DECODE[argb >> 16 & 255], DECODE[argb >> 8 & 255], DECODE[argb & 255]);
+        return apply(argb, 0f, 0f);
+    }
+
+    /** Matches FrameRenderer for an already white-balanced sRGB camera image. */
+    int apply(int argb, float warmth, float tint) {
+        float r = DECODE[argb >> 16 & 255], g = DECODE[argb >> 8 & 255], b = DECODE[argb & 255];
+        if (warmth != 0f || tint != 0f) {
+            r *= 1f + warmth;
+            g *= 1f - tint * .14f;
+            b *= 1f - warmth * .90f;
+            float peak = Math.max(r, Math.max(g, b));
+            if (peak > 1f) {
+                r /= peak;
+                g /= peak;
+                b /= peak;
+            }
+        }
+        return encode(r, g, b);
     }
 
     int encode(float r, float g, float b) {
@@ -56,74 +78,19 @@ enum PhotoFilter {
 
     int encode(float r, float g, float b, boolean wideGamut) {
         if (this != ORIGINAL) {
-            if (monochrome) {
-                float y = Math.max(0f, Math.min(1f, .26f * r + .64f * g + .10f * b));
-                float light = smooth(.25f, .82f, y);
-                float shade = smooth(.025f, .10f, y) * (1 - smooth(.10f, .40f, y));
-                float fade = 1 - smooth(.86f, 1, y);
-                float gain = 1 + highlights * light * fade + shadows * shade;
-                if (gain > 1 && y > 0) gain = Math.min(gain, 1 / y);
-                float m = Math.max(0f, Math.min(1f, y * gain));
-                int code = gamma(m);
-                return 0xff000000 | code << 16 | code << 8 | code;
-            }
-            float y = wideGamut ? (0.2290036f * r + 0.6917267f * g + 0.0792697f * b)
-                    : (0.2126f * r + 0.7152f * g + 0.0722f * b);
-            float peak0 = Math.max(r, Math.max(g, b));
-            float light = masterLook ? smooth(.20f, .76f, y) : smooth(.25f, .82f, y);
-            float shade = masterLook
-                    ? smooth(.015f, .055f, y) * (1 - smooth(.075f, .22f, y))
-                    : smooth(.025f, .10f, y) * (1 - smooth(.10f, .40f, y));
-            float fade = masterLook
-                    ? 1f - smooth(.68f, .90f, Math.max(y, peak0))
-                    : 1f - smooth(.86f, 1f, y);
-            if (desaturation > 0) {
-                float mix = desaturation * light * fade;
-                r += (y - r) * mix;
-                g += (y - g) * mix;
-                b += (y - b) * mix;
-            }
-            float lumBias = 0f;
-            float blueDepth = 0f;
-            if (masterLook && y > .02f && y < .92f) {
-                float pk = Math.max(r, Math.max(g, b));
-                float mn = Math.min(r, Math.min(g, b));
-                float chroma = pk > 1e-5f ? (pk - mn) / pk : 0f;
-                float cMask = smooth(.06f, .24f, chroma) * smooth(.02f, .10f, y) * (1f - smooth(.65f, .92f, y));
-                if (cMask > 0f) {
-                    float dr = r - y, dg = g - y, db = b - y;
-                    float norm = (float) Math.sqrt(dr * dr + dg * dg + db * db) + 1e-5f;
-                    float nr = dr / norm, ng = dg / norm, nb = db / norm;
-                    float blueW = smooth(.35f, .80f, nb);
-                    float warmW = smooth(.35f, .80f, nr) * smooth(.15f, .60f, -nb);
-                    float yGreenW = smooth(.25f, .70f, ng) * smooth(-.10f, .35f, nr);
-                    lumBias = (-0.040f * blueW + 0.025f * warmW * (1f - smooth(.25f, .55f, y))) * cMask;
-                    blueDepth = 0.08f * blueW * cMask;
-                    if (yGreenW > 0f) {
-                        float shift = 0.045f * yGreenW * cMask;
-                        r = Math.max(0f, r - shift * Math.max(0f, r - b) * 0.45f);
-                        b = Math.min(1f, b + shift * Math.max(0f, g - b) * 0.18f);
-                    }
-                }
-            }
-            if ((vibrance > 0 || blueDepth > 0) && y > .02f && (masterLook || y < .78f)) {
-                float pk = Math.max(r, Math.max(g, b));
-                float mn = Math.min(r, Math.min(g, b));
-                float chroma = pk > 1e-5f ? (pk - mn) / pk : 0f;
-                float yGate = masterLook ? Math.max(y, pk) : y;
-                float boost = vibrance * smooth(.05f, .25f, chroma) * (1f - smooth(.55f, .88f, chroma))
-                        * smooth(.02f, .12f, y) * (1f - smooth(masterLook ? .50f : .48f, masterLook ? .82f : .78f, yGate))
-                        + blueDepth;
-                r = Math.max(0f, y + (r - y) * (1f + boost));
-                g = Math.max(0f, y + (g - y) * (1f + boost));
-                b = Math.max(0f, y + (b - y) * (1f + boost));
-            }
+            float y = wideGamut ? (.2290036f * r + .6917267f * g + .0792697f * b)
+                    : (.2126f * r + .7152f * g + .0722f * b);
+            // The two curves meet at middle grey. Ease back to unity for deep
+            // blacks and near the gamut boundary, including saturated primaries.
+            float low = smooth(.001f, .025f, y) * (1f - smooth(.035f, .22f, y));
+            float high = smooth(.22f, .55f, y);
             float peak = Math.max(r, Math.max(g, b));
-            float gain = 1 + highlights * light * fade + shadows * shade + lumBias;
-            if (gain > 1 && peak > 0) gain = Math.min(gain, 1 / peak);
-            r = Math.max(0f, r * gain);
-            g = Math.max(0f, g * gain);
-            b = Math.max(0f, b * gain);
+            // The roll-off must be wide enough that highly saturated blues
+            // keep getting brighter even as their shadow lift fades away.
+            float gain = 1f + (shadows * low + highlights * high) * (1f - smooth(.46f, 1f, peak));
+            r *= gain;
+            g *= gain;
+            b *= gain;
         }
         return 0xff000000 | gamma(r) << 16 | gamma(g) << 8 | gamma(b);
     }

@@ -7,8 +7,10 @@ import android.content.Context;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
+import android.graphics.Rect;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
@@ -62,13 +64,14 @@ final class PhotoStore {
         final String summary;
         final String look;
         final String modeLabel;
-        final boolean ultraHdr;
+        final boolean ultraHdr, hasDng;
 
-        PhotoMeta(String summary, String look, String modeLabel, boolean ultraHdr) {
+        PhotoMeta(String summary, String look, String modeLabel, boolean ultraHdr, boolean hasDng) {
             this.summary = summary;
             this.look = look;
             this.modeLabel = modeLabel;
             this.ultraHdr = ultraHdr;
+            this.hasDng = hasDng;
         }
     }
 
@@ -160,26 +163,53 @@ final class PhotoStore {
     }
 
     static Uri saveDeviceJpeg(Context context, Image image, TotalCaptureResult shot, long time,
-                              int degrees, float biasEv, PhotoFilter filter) throws IOException {
+                              int degrees, float biasEv, PhotoFilter filter, float warmth, float tint,
+                              float softwareZoom,
+                              int focal35mm) throws IOException {
         ByteBuffer jpeg = image.getPlanes()[0].getBuffer().duplicate();
-        if (filter != PhotoFilter.ORIGINAL) {
+        boolean crop = softwareZoom > 1.005f;
+        boolean adjust = filter != PhotoFilter.ORIGINAL || warmth != 0f || tint != 0f;
+        if (crop || adjust) {
             byte[] encoded = new byte[jpeg.remaining()];
             jpeg.get(encoded);
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inMutable = true;
             options.inPreferredConfig = Bitmap.Config.ARGB_8888;
             options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
-            Bitmap bitmap = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
+            // Apply only the crop performed by the viewfinder shader. The camera
+            // has already applied any hardware zoom to its JPEG.
+            Bitmap bitmap;
+            if (crop) {
+                BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(encoded, 0, encoded.length);
+                try {
+                    int w = decoder.getWidth(), h = decoder.getHeight();
+                    int dx = Math.round(w * (1f - 1f / softwareZoom) / 2f);
+                    int dy = Math.round(h * (1f - 1f / softwareZoom) / 2f);
+                    bitmap = decoder.decodeRegion(new Rect(dx, dy, w - dx, h - dy), options);
+                } finally {
+                    decoder.recycle();
+                }
+            } else {
+                bitmap = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
+            }
             if (bitmap == null) throw new IOException("无法读取原生 JPEG");
             try {
-                int width = bitmap.getWidth();
-                int[] row = new int[width];
-                for (int y = 0; y < bitmap.getHeight(); y++) {
-                    bitmap.getPixels(row, 0, width, 0, y, width, 1);
-                    for (int x = 0; x < width; x++) row[x] = filter.apply(row[x]);
-                    bitmap.setPixels(row, 0, width, 0, y, width, 1);
+                if (adjust) {
+                    if (!bitmap.isMutable()) {
+                        Bitmap editable = bitmap.copy(Bitmap.Config.ARGB_8888, true);
+                        if (editable == null) throw new IOException("无法处理 JPEG 色彩");
+                        bitmap.recycle();
+                        bitmap = editable;
+                    }
+                    int width = bitmap.getWidth();
+                    int[] row = new int[width];
+                    for (int y = 0; y < bitmap.getHeight(); y++) {
+                        bitmap.getPixels(row, 0, width, 0, y, width, 1);
+                        for (int x = 0; x < width; x++) row[x] = filter.apply(row[x], warmth, tint);
+                        bitmap.setPixels(row, 0, width, 0, y, width, 1);
+                    }
                 }
-                return saveBitmap(context, bitmap, time, shot, biasEv, degrees, ".jpg", "TrueHue JPEG", filter.exif, 0);
+                return saveBitmap(context, bitmap, time, shot, biasEv, degrees, ".jpg", "TrueHue JPEG", filter.exif, focal35mm);
             } finally {
                 bitmap.recycle();
             }
@@ -189,6 +219,7 @@ final class PhotoStore {
             while (jpeg.hasRemaining()) channel.write(jpeg);
         }, exif -> {
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, Integer.toString(orientation(degrees)));
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "TrueHue JPEG");
             exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, filter.exif);
         });
     }
@@ -251,22 +282,40 @@ final class PhotoStore {
                 }
                 String software = exif.getAttribute(ExifInterface.TAG_SOFTWARE);
                 String desc = exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION);
-                String mode = "TrueHue RAW".equals(software) ? "原彩"
+                String mode = "TrueHue RAW".equals(software) ? "直出"
                         : "TrueHue JPEG".equals(software) ? "高清" : "快拍";
-                String look = lookLabel(desc);
-                return new PhotoMeta(sb.toString(), look, mode, hasGainmap);
+                String look = PhotoFilter.labelForExif(desc);
+                return new PhotoMeta(sb.toString(), look, mode, hasGainmap,
+                        hasPublishedDng(context.getContentResolver(), uri));
             }
         } catch (IOException | RuntimeException ignored) {
             return null;
         }
     }
 
-    private static String lookLabel(String desc) {
-        if (desc == null || desc.isEmpty()) return "原彩";
-        for (PhotoFilter f : PhotoFilter.values()) {
-            if (desc.contains(f.exif)) return f.label;
+    // The JPEG's EXIF describes the processing pipeline, not whether a negative was saved.
+    static boolean hasPublishedDng(ContentResolver resolver, Uri jpeg) {
+        String path = MediaStore.Images.Media.RELATIVE_PATH;
+        String name = MediaStore.Images.Media.DISPLAY_NAME;
+        String dng;
+        try (Cursor c = resolver.query(jpeg, new String[]{path, name}, null, null, null)) {
+            if (c == null || !c.moveToFirst() || !ALBUM_DIRECTORY.equals(c.getString(0))) return false;
+            String file = c.getString(1);
+            if (file == null || !file.toLowerCase(Locale.ROOT).endsWith(".jpg")) return false;
+            dng = file.substring(0, file.length() - 4) + ".dng";
+        } catch (RuntimeException e) {
+            return false;
         }
-        return "原彩";
+        String where = path + " = ? AND " + name + " = ? AND "
+                + MediaStore.Images.Media.IS_PENDING + " = 0 AND "
+                + MediaStore.Images.Media.IS_TRASHED + " = 0 AND "
+                + MediaStore.Images.Media.SIZE + " > 0";
+        try (Cursor c = resolver.query(IMAGES, new String[]{MediaStore.Images.Media._ID},
+                where, new String[]{ALBUM_DIRECTORY, dng}, null)) {
+            return c != null && c.moveToFirst();
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private static int orientation(int degrees) {
@@ -373,6 +422,24 @@ final class PhotoStore {
         return out;
     }
 
+    // Keep the point and displayed sRGB value together, keyed to the published JPG. Neither the
+    // sensor data nor the photo carries app-specific metadata when shared.
+    private static android.content.SharedPreferences picks(Context context) {
+        return context.getSharedPreferences("picked_positions", Context.MODE_PRIVATE);
+    }
+
+    static void rememberPick(Context context, Uri uri, ScenePalette.Point point, int preview) {
+        picks(context).edit().putLong(uri.toString(), point.pack(preview)).apply();
+    }
+
+    static int pickedPreview(Context context, Uri uri) {
+        return ScenePalette.Point.previewColor(picks(context).getLong(uri.toString(), -1));
+    }
+
+    static ScenePalette.Point pickedPoint(Context context, Uri uri) {
+        return ScenePalette.Point.unpack(picks(context).getLong(uri.toString(), -1));
+    }
+
     static DeleteResult deletePhoto(Context context, Uri uri) {
         ContentResolver resolver = context.getContentResolver();
         String path = MediaStore.Images.Media.RELATIVE_PATH;
@@ -395,6 +462,7 @@ final class PhotoStore {
             return DeleteResult.FAILED;
         }
 
+        picks(context).edit().remove(uri.toString()).apply();
         if (displayName == null || !displayName.toLowerCase(Locale.ROOT).endsWith(".jpg")) {
             return DeleteResult.DELETED;
         }

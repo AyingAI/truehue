@@ -84,6 +84,10 @@ public final class CameraInput {
             this.physicalId = physicalId;
             this.info = info;
         }
+
+        float factor(int mainMm) {
+            return equivalentMm > 0 && mainMm > 0 ? (float) equivalentMm / mainMm : 1f;
+        }
     }
 
     private static final String TAG = "TrueHue.Camera";
@@ -276,6 +280,10 @@ public final class CameraInput {
                 if (lens.physicalId != null && lens.label.equals("主摄")) {
                     addSetups(manager.getCameraCharacteristics(lens.deviceId), null, true);
                 }
+                // Exhaust the main lens's RAW options before accepting a JPEG-only session.
+                // Keep the physical camera first within each format.
+                setups.sort(Comparator.comparingInt(s -> s.format == ImageFormat.RAW_SENSOR ? 0
+                        : s.format == ImageFormat.JPEG ? 1 : 2));
                 if (setups.isEmpty()) {
                     fail("这个镜头没有提供可用的取景输出。", null);
                     return;
@@ -329,13 +337,25 @@ public final class CameraInput {
                 }
                 Size full = format == ImageFormat.UNKNOWN ? null : largest(map, format);
                 if (format != ImageFormat.UNKNOWN && full == null) continue;
-                for (int i = 0; i < previews.size(); i++) {
-                    Size preview = previews.get(i);
-                    if (format == ImageFormat.RAW_SENSOR && i == 0 && allowBurst) {
-                        setups.add(new Setup(info, physicalId, preview, format, full, 6));
+                addSizes(info, physicalId, previews, format, full);
+                if (format == ImageFormat.RAW_SENSOR) {
+                    // A high-resolution RAW size may be unavailable with a preview stream.
+                    Size standard = largest(map.getOutputSizes(format));
+                    if (standard != null && !standard.equals(full)) {
+                        addSizes(info, physicalId, previews, format, standard);
                     }
-                    setups.add(new Setup(info, physicalId, preview, format, full, 2));
                 }
+            }
+        }
+
+        private void addSizes(CameraCharacteristics info, String physicalId, List<Size> previews,
+                              int format, Size full) {
+            for (int i = 0; i < previews.size(); i++) {
+                Size preview = previews.get(i);
+                if (format == ImageFormat.RAW_SENSOR && i == 0 && allowBurst) {
+                    setups.add(new Setup(info, physicalId, preview, format, full, 6));
+                }
+                setups.add(new Setup(info, physicalId, preview, format, full, 2));
             }
         }
 
@@ -763,13 +783,15 @@ public final class CameraInput {
     }
 
     private static Size largest(StreamConfigurationMap map, int format) {
+        Size regular = largest(map.getOutputSizes(format));
+        Size high = largest(map.getHighResolutionOutputSizes(format));
+        return high != null && (regular == null || pixels(high) > pixels(regular)) ? high : regular;
+    }
+
+    private static Size largest(Size[] sizes) {
         Size best = null;
-        Size[][] groups = {map.getOutputSizes(format), map.getHighResolutionOutputSizes(format)};
-        for (Size[] group : groups) {
-            if (group == null) continue;
-            for (Size candidate : group) {
-                if (best == null || pixels(candidate) > pixels(best)) best = candidate;
-            }
+        if (sizes != null) for (Size candidate : sizes) {
+            if (best == null || pixels(candidate) > pixels(best)) best = candidate;
         }
         return best;
     }
@@ -806,8 +828,8 @@ public final class CameraInput {
         }
         sizes.sort(Comparator.<Size>comparingInt(s ->
                 map.getOutputMinFrameDuration(SurfaceTexture.class, s) > 41_700_000L ? 1 : 0)
-                .thenComparingInt(s -> pixels(s) >= 850_000 ? 0 : 1)
                 .thenComparingInt(s -> Math.abs(s.getWidth() / (double) s.getHeight() - 4.0 / 3.0) < 0.025 ? 0 : 1)
+                .thenComparingInt(s -> pixels(s) >= 850_000 ? 0 : 1)
                 .thenComparing(Comparator.comparingLong(CameraInput::pixels).reversed()));
         if (sizes.size() <= 3) return sizes;
         List<Size> candidates = new ArrayList<>();

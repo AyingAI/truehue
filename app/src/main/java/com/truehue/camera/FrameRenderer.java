@@ -11,6 +11,8 @@ import android.util.Log;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -27,111 +29,57 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         void onFrameReady();
         void onHighlightMeter(boolean protect);
         default void onHistogram(float[] bins, float clipFraction) {}
-        default void onSceneLight(int ambientColor, int[] swatches) {}
+        default void onSceneLight(int[] swatches) {}
+        default void onLoupe(ScenePalette.Point at, int[] patch) {}
+        default void onPickupUnavailable() {}
         void onRenderError(String message);
     }
 
-    private static final String VERTEX =
-            "attribute vec2 position;\n" +
-            "uniform mat4 cameraTransform;\n" +
-            "uniform vec2 turn;\n" +
-            "uniform float flipY;\n" +
-            "uniform float previewZoom;\n" +
-            "varying vec2 uv;\n" +
-            "varying float screenX;\n" +
-            "void main() {\n" +
-            "  gl_Position = vec4(position, 0.0, 1.0);\n" +
-            "  screenX = 0.5 + 0.5 * position.x;\n" +
-            "  vec2 p = vec2(position.x, position.y * flipY) / max(previewZoom, 1.0);\n" +
-            "  p = mat2(turn.x, turn.y, -turn.y, turn.x) * p;\n" +
-            "  uv = (cameraTransform * vec4(0.5 + 0.5 * p, 0.0, 1.0)).xy;\n" +
-            "}\n";
+    private static final String VERTEX = """
+            attribute vec2 position;
+            void main() { gl_Position = vec4(position, 0.0, 1.0); }
+            """;
 
     private static final String FRAGMENT = """
             #extension GL_OES_EGL_image_external : require
             precision highp float;
-            varying vec2 uv;
-            varying float screenX;
+            uniform mat4 cameraTransform;
+            uniform vec2 turn;
+            uniform float flipY;
+            uniform float previewZoom;
+            // Offset in full-image pixels, then reciprocal image dimensions.
+            uniform vec4 region;
             uniform samplerExternalOES cameraImage;
-            // grade: (highlights, shadows, desaturation)
-            uniform vec3 grade;
-            // look: (vibrance, monochrome, masterLook)
-            uniform vec3 look;
+            uniform vec2 grade; // (shadows, highlights)
             // wbShift: (warmth, tint)
             uniform vec2 wbShift;
             uniform float splitPos;
             void main() {
+              // Identical pixel centres for both passes. A negative viewport or
+              // interpolating UVs across two differently sized quads can drift.
+              vec2 screen = (gl_FragCoord.xy + region.xy) * region.zw;
+              float screenX = screen.x;
+              vec2 p = (2.0 * screen - 1.0) * vec2(1.0, flipY) / max(previewZoom, 1.0);
+              p = mat2(turn.x, turn.y, -turn.y, turn.x) * p;
+              vec2 uv = (cameraTransform * vec4(0.5 + 0.5 * p, 0.0, 1.0)).xy;
               vec3 c = texture2D(cameraImage, uv).rgb;
               bool splitActive = splitPos > 0.001 && splitPos < 0.999;
               bool applyGrade = !(splitActive && screenX < splitPos);
-              bool hasLook = (applyGrade && (any(notEqual(grade, vec3(0.0))) || any(notEqual(look, vec3(0.0)))))
-                      || any(notEqual(wbShift, vec2(0.0)));
-              if (hasLook) {
+              bool applyTone = applyGrade && any(notEqual(grade, vec2(0.0)));
+              bool adjustWhite = any(notEqual(wbShift, vec2(0.0)));
+              if (applyTone || adjustWhite) {
                 vec3 rgb = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
-                if (any(notEqual(wbShift, vec2(0.0)))) {
+                if (adjustWhite) {
                   rgb *= vec3(1.0 + wbShift.x, 1.0 - wbShift.y * 0.14, 1.0 - wbShift.x * 0.90);
-                  rgb = clamp(rgb, 0.0, 1.0);
+                  rgb /= max(1.0, max(rgb.r, max(rgb.g, rgb.b)));
                 }
-                if (applyGrade && (any(notEqual(grade, vec3(0.0))) || any(notEqual(look, vec3(0.0))))) {
-                  if (look.y > 0.5) {
-                    float m = clamp(dot(rgb, vec3(0.26, 0.64, 0.10)), 0.0, 1.0);
-                    float light = smoothstep(0.25, 0.82, m);
-                    float shade = smoothstep(0.025, 0.10, m) * (1.0 - smoothstep(0.10, 0.40, m));
-                    float fade = 1.0 - smoothstep(0.86, 1.0, m);
-                    float gain = 1.0 + grade.x * light * fade + grade.y * shade;
-                    if (gain > 1.0 && m > 0.0) gain = min(gain, 1.0 / m);
-                    rgb = vec3(clamp(m * gain, 0.0, 1.0));
-                  } else {
-                    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-                    bool isMaster = look.z > 0.5;
-                    float peak0 = max(rgb.r, max(rgb.g, rgb.b));
-                    float light = isMaster ? smoothstep(0.20, 0.76, y) : smoothstep(0.25, 0.82, y);
-                    float shade = isMaster
-                        ? smoothstep(0.015, 0.055, y) * (1.0 - smoothstep(0.075, 0.22, y))
-                        : smoothstep(0.025, 0.10, y) * (1.0 - smoothstep(0.10, 0.40, y));
-                    float fade = isMaster
-                        ? 1.0 - smoothstep(0.68, 0.90, max(y, peak0))
-                        : 1.0 - smoothstep(0.86, 1.0, y);
-                    if (grade.z > 0.0) {
-                      rgb = mix(rgb, vec3(y), grade.z * light * fade);
-                    }
-                    float lumBias = 0.0;
-                    float blueDepth = 0.0;
-                    if (isMaster && y > 0.02 && y < 0.92) {
-                      float pk = max(rgb.r, max(rgb.g, rgb.b));
-                      float mn = min(rgb.r, min(rgb.g, rgb.b));
-                      float chroma = pk > 0.0001 ? (pk - mn) / pk : 0.0;
-                      float cMask = smoothstep(0.06, 0.24, chroma) * smoothstep(0.02, 0.10, y) * (1.0 - smoothstep(0.65, 0.92, y));
-                      if (cMask > 0.0) {
-                        vec3 opp = rgb - vec3(y);
-                        vec3 n = opp / (length(opp) + 0.00001);
-                        float blueW = smoothstep(0.35, 0.80, n.b);
-                        float warmW = smoothstep(0.35, 0.80, n.r) * smoothstep(0.15, 0.60, -n.b);
-                        float yGreenW = smoothstep(0.25, 0.70, n.g) * smoothstep(-0.10, 0.35, n.r);
-                        lumBias = (-0.040 * blueW + 0.025 * warmW * (1.0 - smoothstep(0.25, 0.55, y))) * cMask;
-                        blueDepth = 0.08 * blueW * cMask;
-                        if (yGreenW > 0.0) {
-                          float shift = 0.045 * yGreenW * cMask;
-                          rgb.r = max(0.0, rgb.r - shift * max(0.0, rgb.r - rgb.b) * 0.45);
-                          rgb.b = min(1.0, rgb.b + shift * max(0.0, rgb.g - rgb.b) * 0.18);
-                        }
-                      }
-                    }
-                    if ((look.x > 0.0 || blueDepth > 0.0) && y > 0.02 && (isMaster || y < 0.78)) {
-                      float pk = max(rgb.r, max(rgb.g, rgb.b));
-                      float mn = min(rgb.r, min(rgb.g, rgb.b));
-                      float chroma = pk > 0.0001 ? (pk - mn) / pk : 0.0;
-                      float yGate = isMaster ? max(y, pk) : y;
-                      float boost = look.x * smoothstep(0.05, 0.25, chroma) * (1.0 - smoothstep(0.55, 0.88, chroma))
-                          * smoothstep(0.02, 0.12, y) * (1.0 - smoothstep(isMaster ? 0.50 : 0.48, isMaster ? 0.82 : 0.78, yGate))
-                          + blueDepth;
-                      rgb = clamp(vec3(y) + (rgb - vec3(y)) * (1.0 + boost), 0.0, 1.0);
-                    }
-                    float peak = max(rgb.r, max(rgb.g, rgb.b));
-                    float gain = 1.0 + grade.x * light * fade + grade.y * shade + lumBias;
-                    if (gain > 1.0 && peak > 0.0) gain = min(gain, 1.0 / peak);
-                    rgb = clamp(rgb * gain, 0.0, 1.0);
-                  }
+                // Keep in sync with PhotoFilter.encode for JPEG and RAW.
+                if (applyTone) {
+                  float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                  float low = smoothstep(0.001, 0.025, y) * (1.0 - smoothstep(0.035, 0.22, y));
+                  float high = smoothstep(0.22, 0.55, y);
+                  float peak = max(rgb.r, max(rgb.g, rgb.b));
+                  rgb *= 1.0 + (grade.x * low + grade.y * high) * (1.0 - smoothstep(0.46, 1.0, peak));
                 }
                 c = mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0/2.4)) - 0.055, step(0.0031308, rgb));
               }
@@ -143,7 +91,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             """;
 
     private final GLSurfaceView view;
-    private final Listener listener;
+    private volatile Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger generation = new AtomicInteger();
     private final AtomicBoolean pendingFrame = new AtomicBoolean();
@@ -153,18 +101,35 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
     private PhotoFilter filter = PhotoFilter.ORIGINAL;
     private float wbWarmth, wbTint, previewZoom = 1f, splitPos = 0f;
     private final HighlightMeter meter = new HighlightMeter();
-    private boolean metering, histogramEnabled = true, ambientEnabled = true, meterFailed;
+    private boolean metering, histogramEnabled = true, meterFailed;
     private long lastMeterFrame;
-    private int meterPassCount, lastAmbientSent;
+    private final LivePicker picker = new LivePicker();
+    private boolean useWindowForPicker;
+    private volatile boolean reviewing;
+    private static final int METER_WIDTH = 32, METER_HEIGHT = 24;
+    private static final Executor PALETTES = Executors.newSingleThreadExecutor(r -> {
+        Thread worker = new Thread(r, "TrueHue-Palette");
+        worker.setDaemon(true);
+        return worker;
+    });
+    private final AtomicBoolean palettePending = new AtomicBoolean();
+    private static final PhotoFilter[] TONES = PhotoFilter.values();
+    private static final int SAMPLE_W = 96, SAMPLE_H = 42;
+    private final AtomicBoolean samplesPending = new AtomicBoolean();
+    private volatile Consumer<Bitmap> sampleSink;
+    private ByteBuffer sampleBuffer;
+    private long sampleTime;
+    private boolean samplesFailed;
+    private final int[] scene = new int[METER_WIDTH * METER_HEIGHT];
 
     // All camera texture and OpenGL state below belongs to the GLSurfaceView render thread.
     private SurfaceTexture input;
     private boolean hasFrame;
     private boolean failed;
     private int contextGeneration;
-    private int program, externalTexture, meterFbo, meterTex;
+    private int program, externalTexture, analysisFbo, analysisTex;
     private ByteBuffer meterBuf;
-    private int position, cameraTransform, turn, flipY, previewZoomLoc, grade, look, wbShift, splitPosLoc, cameraImage;
+    private int position, region, cameraTransform, turn, flipY, previewZoomLoc, grade, wbShift, splitPosLoc, cameraImage;
     private int viewWidth, viewHeight, imageWidth, imageHeight;
 
     public FrameRenderer(GLSurfaceView view, Listener listener) {
@@ -173,17 +138,27 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         quad.put(new float[]{-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f}).position(0);
     }
 
-    void setFilter(PhotoFilter selected) {
-        view.queueEvent(() -> {
-            filter = selected;
+    void setToneSamples(Consumer<Bitmap> sink) {
+        sampleSink = sink;
+        if (sink != null) view.queueEvent(() -> {
+            sampleTime = 0;
             view.requestRender();
         });
     }
 
-    void setWhiteBalancePreview(float manualKelvin, float manualTint) {
-        float warmth = SensorColorMatrix.previewWarmth(manualKelvin);
+    void setFilter(PhotoFilter selected) {
+        view.queueEvent(() -> {
+            filter = selected;
+            splitPos = 0f;
+            view.requestRender();
+        });
+    }
+
+    void setWhiteBalancePreview(float manualKelvin, float manualTint, float sceneKelvin) {
+        float warmth = SensorColorMatrix.previewWarmth(manualKelvin, sceneKelvin);
         float tint = manualKelvin >= 2000f ? Math.max(-1f, Math.min(1f, manualTint)) : 0f;
         view.queueEvent(() -> {
+            if (warmth == wbWarmth && tint == wbTint) return;
             wbWarmth = warmth;
             wbTint = tint;
             view.requestRender();
@@ -245,40 +220,71 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         hasFrame = false;
         failed = false;
         externalTexture = 0;
-        meterFbo = 0;
-        meterTex = 0;
+        analysisFbo = 0;
+        analysisTex = 0;
         meterBuf = null;
+        useWindowForPicker = false;
+        meterFailed = false;
         program = 0;
         try {
             program = makeProgram();
             position = glGetAttribLocation(program, "position");
+            region = glGetUniformLocation(program, "region");
             cameraTransform = glGetUniformLocation(program, "cameraTransform");
             turn = glGetUniformLocation(program, "turn");
             flipY = glGetUniformLocation(program, "flipY");
             previewZoomLoc = glGetUniformLocation(program, "previewZoom");
             grade = glGetUniformLocation(program, "grade");
-            look = glGetUniformLocation(program, "look");
             wbShift = glGetUniformLocation(program, "wbShift");
             splitPosLoc = glGetUniformLocation(program, "splitPos");
             cameraImage = glGetUniformLocation(program, "cameraImage");
             glDisable(GL_DITHER);
-            int[] texture = new int[1];
-            glGenTextures(1, texture, 0);
-            externalTexture = texture[0];
-            configureTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTexture);
-            checkGl();
-            input = new SurfaceTexture(externalTexture);
-            SurfaceTexture created = input;
-            input.setOnFrameAvailableListener(ignored -> {
-                if (generation.get() == epoch && !pendingFrame.getAndSet(true)) {
-                    view.requestRender();
-                }
-            }, main);
-            notifyCurrent(epoch, () -> listener.onInputReady(created));
+            createInput(epoch);
         } catch (RuntimeException e) {
             failed = true;
             report(epoch, "无法初始化相机预览", e);
         }
+    }
+
+    // Keep the GL context, shaders, view and metering buffers. A fresh texture queue
+    // prevents the outgoing lens's last buffer from unlocking the new shutter.
+    void replaceInput(Listener next) {
+        int epoch = generation.incrementAndGet();
+        listener = next;
+        view.queueEvent(() -> {
+            if (generation.get() != epoch) return;
+            contextGeneration = epoch;
+            releaseInput();
+            if (externalTexture != 0) glDeleteTextures(1, new int[]{externalTexture}, 0);
+            try {
+                createInput(epoch);
+            } catch (RuntimeException e) {
+                report(epoch, "无法切换取景画面", e);
+            }
+        });
+    }
+
+    private void createInput(int epoch) {
+        hasFrame = false;
+        imageWidth = imageHeight = 0;
+        splitPos = 0f;
+        previewZoom = 1f;
+        lastMeterFrame = 0L;
+        sampleTime = 0L;
+        samplesFailed = false;
+        int[] texture = new int[1];
+        glGenTextures(1, texture, 0);
+        externalTexture = texture[0];
+        configureTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTexture);
+        checkGl();
+        input = new SurfaceTexture(externalTexture);
+        SurfaceTexture created = input;
+        input.setOnFrameAvailableListener(ignored -> {
+            if (generation.get() == epoch && !pendingFrame.getAndSet(true)) {
+                view.requestRender();
+            }
+        }, main);
+        notifyCurrent(epoch, () -> listener.onInputReady(created));
     }
 
     @Override
@@ -299,7 +305,8 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         if (generation.get() != epoch) return;
         try {
             boolean firstFrame = !hasFrame;
-            if (pendingFrame.getAndSet(false)) {
+            boolean newFrame = pendingFrame.getAndSet(false);
+            if (newFrame) {
                 input.updateTexImage();
                 input.getTransformMatrix(transform);
                 hasFrame = true;
@@ -309,52 +316,147 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             float scale = Math.min((float) viewWidth / imageWidth, (float) viewHeight / imageHeight);
             int width = Math.max(1, Math.round(imageWidth * scale));
             int height = Math.max(1, Math.round(imageHeight * scale));
-            glViewport((viewWidth - width) / 2, (viewHeight - height) / 2, width, height);
-            draw(filter, wbWarmth, wbTint, 0, false, splitPos);
+            // Finish tiny analysis passes before submitting the expensive display
+            // pass. Reading from the window can stall a tile-based GPU until it has
+            // resolved the entire viewfinder, even for a single pixel.
+            LivePicker.Tile tile = picker.begin(width, height, System.nanoTime(), newFrame);
+            if (tile != null && !useWindowForPicker) {
+                try {
+                    bindAnalysisBuffer();
+                    glViewport(0, 0, tile.width, tile.height);
+                    draw(filter, wbWarmth, wbTint, 0, false, splitPos,
+                            tile.left, tile.bottom, width, height);
+                    readLoupe(epoch, tile, 0, 0);
+                    tile = null;
+                } catch (RuntimeException e) {
+                    useWindowForPicker = true;
+                    Log.w("TrueHue", "Using window for colour sampling", e);
+                } finally {
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                }
+            }
+            if (!reviewing) {
+                updateMeter(epoch);
+                if (sampleSink != null) updateToneSamples(epoch);
+            }
+            int left = (viewWidth - width) / 2, bottom = (viewHeight - height) / 2;
+            glViewport(left, bottom, width, height);
+            draw(filter, wbWarmth, wbTint, 0, false, splitPos, -left, -bottom, width, height);
             if (firstFrame) {
                 checkGl();
                 notifyCurrent(epoch, listener::onFrameReady);
             }
-            long frame = input.getTimestamp();
-            long interval = histogramEnabled ? 340_000_000L : 650_000_000L;
-            if ((metering || histogramEnabled || ambientEnabled) && !meterFailed
-                    && (lastMeterFrame == 0 || frame - lastMeterFrame >= interval)) {
-                lastMeterFrame = frame;
+            if (tile != null) {
                 try {
-                    ByteBuffer sample = readMeterPixels();
-                    if (metering || histogramEnabled) {
-                        boolean protect = meter.update(sample.duplicate());
-                        if (metering) {
-                            notifyCurrent(epoch, () -> listener.onHighlightMeter(protect));
-                        }
-                        if (histogramEnabled) {
-                            float[] bins = meter.histogramCopy();
-                            float clip = meter.clipFraction();
-                            notifyCurrent(epoch, () -> listener.onHistogram(bins, clip));
-                        }
-                    }
-                    if (ambientEnabled && (meterPassCount++ & 1) == 0) {
-                        int[] light = sampleSceneLight(sample.duplicate());
-                        int ambient = light[0];
-                        int diff = Math.abs(android.graphics.Color.red(ambient) - android.graphics.Color.red(lastAmbientSent))
-                                + Math.abs(android.graphics.Color.green(ambient) - android.graphics.Color.green(lastAmbientSent))
-                                + Math.abs(android.graphics.Color.blue(ambient) - android.graphics.Color.blue(lastAmbientSent));
-                        if (lastAmbientSent == 0 || diff >= 12) {
-                            lastAmbientSent = ambient;
-                            int[] swatches = new int[]{light[1], light[2], light[3]};
-                            notifyCurrent(epoch, () -> listener.onSceneLight(ambient, swatches));
-                        }
-                    }
-                } catch (RuntimeException e) {
-                    meterFailed = true;
-                    notifyCurrent(epoch, () -> listener.onHighlightMeter(false));
-                    Log.w("TrueHue", "Highlight metering unavailable", e);
+                    readLoupe(epoch, tile, left + tile.left, bottom + tile.bottom);
+                } catch (RuntimeException unavailable) {
+                    // A driver readback error must never take down the camera.
+                    Log.w("TrueHue", "Picker readback unavailable", unavailable);
+                    LivePicker.Tile missed = tile;
+                    main.post(() -> {
+                        boolean current = picker.reject(missed);
+                        if (current && generation.get() == epoch) listener.onPickupUnavailable();
+                        else if (picker.needsRead()) view.requestRender();
+                    });
                 }
             }
         } catch (RuntimeException e) {
             failed = true;
             report(epoch, "相机预览中断", e);
         }
+    }
+
+    // Render the same centre crop for each choice into one small atlas. The
+    // existing analysis FBO is reused and there is only one readback per strip.
+    private void updateToneSamples(int epoch) {
+        Consumer<Bitmap> sink = sampleSink;
+        long now = System.nanoTime();
+        if (sink == null || samplesFailed || (sampleTime != 0 && now - sampleTime < 330_000_000L)
+                || !samplesPending.compareAndSet(false, true)) return;
+        sampleTime = now;
+        try {
+            int rows = TONES.length * SAMPLE_H;
+            if (sampleBuffer == null) {
+                sampleBuffer = ByteBuffer.allocateDirect(SAMPLE_W * rows * 4).order(ByteOrder.nativeOrder());
+            }
+            bindAnalysisBuffer();
+            int fullH = Math.max(SAMPLE_H, Math.round(SAMPLE_W * (float) imageHeight / imageWidth));
+            for (int i = 0; i < TONES.length; i++) {
+                int bottom = i * SAMPLE_H;
+                glViewport(0, bottom, SAMPLE_W, SAMPLE_H);
+                draw(TONES[i], wbWarmth, wbTint, 0, true, 0f, 0,
+                        (fullH - SAMPLE_H) / 2 - bottom, SAMPLE_W, fullH);
+            }
+            sampleBuffer.clear();
+            glReadPixels(0, 0, SAMPLE_W, rows, GL_RGBA, GL_UNSIGNED_BYTE, sampleBuffer);
+            checkGl();
+            sampleBuffer.rewind();
+            Bitmap strip = Bitmap.createBitmap(SAMPLE_W, rows, Bitmap.Config.ARGB_8888);
+            strip.copyPixelsFromBuffer(sampleBuffer);
+            main.post(() -> {
+                samplesPending.set(false);
+                if (epoch == generation.get() && sink == sampleSink && !reviewing) sink.accept(strip);
+                else strip.recycle();
+            });
+        } catch (RuntimeException | OutOfMemoryError unavailable) {
+            samplesPending.set(false);
+            samplesFailed = true;
+            Log.w("TrueHue", "Tone thumbnails unavailable", unavailable);
+        } finally {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+    }
+
+    private void updateMeter(int epoch) {
+        boolean picking = picker.active();
+        boolean needHistogram = histogramEnabled && !picking;
+        boolean needPalette = !picking && !palettePending.get();
+        long frame = input.getTimestamp();
+        long interval = 340_000_000L;
+        if (!meterFailed && (needPalette || metering || needHistogram)
+                && (lastMeterFrame == 0 || frame - lastMeterFrame >= interval)) {
+            lastMeterFrame = frame;
+            try {
+                boolean needMeter = metering || needHistogram;
+                ByteBuffer sample = readMeterPixels(!needMeter);
+                if (needMeter) {
+                    boolean protect = meter.update(sample.duplicate());
+                    if (metering) {
+                        notifyCurrent(epoch, () -> listener.onHighlightMeter(protect));
+                    }
+                    if (needHistogram) {
+                        float[] bins = meter.histogramCopy();
+                        float clip = meter.clipFraction();
+                        notifyCurrent(epoch, () -> listener.onHistogram(bins, clip));
+                    }
+                }
+                if (needPalette) {
+                    if (needMeter && (filter != PhotoFilter.ORIGINAL || wbWarmth != 0 || wbTint != 0)) {
+                        sample = readMeterPixels(true);
+                    }
+                    for (int i = 0; i < scene.length; i++) scene[i] = ScenePalette.argb(sample, i * 4);
+                    palettePending.set(true);
+                    PALETTES.execute(() -> {
+                        try {
+                            int[] palette = ScenePalette.extract(scene);
+                            notifyCurrent(epoch, () -> {
+                                if (!reviewing) listener.onSceneLight(palette);
+                            });
+                        } finally {
+                            palettePending.set(false);
+                        }
+                    });
+                }
+            } catch (RuntimeException e) {
+                meterFailed = true;
+                notifyCurrent(epoch, () -> listener.onHighlightMeter(false));
+                Log.w("TrueHue", "Highlight metering unavailable", e);
+            }
+        }
+    }
+
+    void setReviewing(boolean open) {
+        reviewing = open;
     }
 
     /** Captures a small instant latent preview from the latched viewfinder frame for darkroom developing UI. */
@@ -388,73 +490,27 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         });
     }
 
-    private static int[] sampleSceneLight(ByteBuffer rgba) {
-        int count = rgba.remaining() / 4;
-        if (count <= 0) return new int[]{0xffe89b3c, 0xff22201e, 0xff706a62, 0xffd8c2a0};
-        long sumR = 0, sumG = 0, sumB = 0;
-        long darkR = 0, darkG = 0, darkB = 0, darkN = 0;
-        long midR = 0, midG = 0, midB = 0, midN = 0;
-        long hiR = 0, hiG = 0, hiB = 0, hiN = 0;
-        for (int i = 0; i < count; i++) {
-            int r = rgba.get() & 255;
-            int g = rgba.get() & 255;
-            int b = rgba.get() & 255;
-            rgba.get();
-            sumR += r;
-            sumG += g;
-            sumB += b;
-            int lum = (54 * r + 183 * g + 19 * b) >> 8;
-            if (lum < 72) {
-                darkR += r;
-                darkG += g;
-                darkB += b;
-                darkN++;
-            } else if (lum < 175) {
-                midR += r;
-                midG += g;
-                midB += b;
-                midN++;
-            } else {
-                hiR += r;
-                hiG += g;
-                hiB += b;
-                hiN++;
-            }
+    // UI thread. Most fine adjustments need no GL round trip. Only a miss
+    // schedules a draw, and a move during a transfer replaces the destination.
+    boolean setPickup(ScenePalette.Point point) {
+        if (picker.move(point, System.nanoTime())) {
+            listener.onLoupe(point, picker.patch);
+            return true;
         }
-        float ar = (float) sumR / count;
-        float ag = (float) sumG / count;
-        float ab = (float) sumB / count;
-        // Lift chroma & normalize luminance gently so scene color warms/cools metallic shutter highlights tastefully
-        float avgLum = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
-        float boost = 1.45f;
-        float lr = avgLum + (ar - avgLum) * boost;
-        float lg = avgLum + (ag - avgLum) * boost;
-        float lb = avgLum + (ab - avgLum) * boost;
-        float maxC = Math.max(1f, Math.max(lr, Math.max(lg, lb)));
-        float targetPeak = 225f;
-        int ambient = 0xff000000
-                | (clampByte(lr * (targetPeak / maxC)) << 16)
-                | (clampByte(lg * (targetPeak / maxC)) << 8)
-                | clampByte(lb * (targetPeak / maxC));
-
-        int s0 = darkN > 0
-                ? rgb((int) (darkR / darkN), (int) (darkG / darkN), (int) (darkB / darkN))
-                : 0xff22201e;
-        int s1 = midN > 0
-                ? rgb((int) (midR / midN), (int) (midG / midN), (int) (midB / midN))
-                : rgb(Math.round(ar), Math.round(ag), Math.round(ab));
-        int s2 = hiN > 0
-                ? rgb((int) (hiR / hiN), (int) (hiG / hiN), (int) (hiB / hiN))
-                : rgb(Math.min(255, Math.round(ar * 1.25f)), Math.min(255, Math.round(ag * 1.25f)), Math.min(255, Math.round(ab * 1.25f)));
-        return new int[]{ambient, s0, s1, s2};
+        if (picker.needsRead()) view.requestRender();
+        return false;
     }
 
-    private static int rgb(int r, int g, int b) {
-        return 0xff000000 | (clampByte(r) << 16) | (clampByte(g) << 8) | clampByte(b);
-    }
-
-    private static int clampByte(float v) {
-        return Math.max(0, Math.min(255, Math.round(v)));
+    private void readLoupe(int epoch, LivePicker.Tile tile, int left, int bottom) {
+        tile.bytes.clear();
+        glReadPixels(left, bottom, tile.width, tile.height, GL_RGBA, GL_UNSIGNED_BYTE, tile.bytes);
+        checkGl();
+        tile.readPixels();
+        main.post(() -> {
+            ScenePalette.Point point = picker.finish(tile, generation.get() == epoch);
+            if (point != null) listener.onLoupe(point, picker.patch);
+            if (picker.needsRead()) view.requestRender();
+        });
     }
 
     /** Queued before latching any subsequent camera buffer, preserving the last rendered frame. */
@@ -483,35 +539,43 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         });
     }
 
-    private ByteBuffer readMeterPixels() {
-        final int mw = 32, mh = 24;
-        if (meterFbo == 0) {
+    private void bindAnalysisBuffer() {
+        if (analysisFbo == 0) {
             int[] fbo = new int[1];
             int[] tex = new int[1];
             glGenFramebuffers(1, fbo, 0);
             glGenTextures(1, tex, 0);
             configureTexture(GL_TEXTURE_2D, tex[0]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, mw, mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, LivePicker.SIDE, LivePicker.SIDE,
+                    0, GL_RGBA, GL_UNSIGNED_BYTE, null);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glDeleteFramebuffers(1, fbo, 0);
                 glDeleteTextures(1, tex, 0);
-                throw new IllegalStateException("Incomplete meter framebuffer");
+                throw new IllegalStateException("Incomplete analysis framebuffer");
             }
-            meterFbo = fbo[0];
-            meterTex = tex[0];
-            meterBuf = ByteBuffer.allocateDirect(mw * mh * 4).order(ByteOrder.nativeOrder());
+            analysisFbo = fbo[0];
+            analysisTex = tex[0];
+            meterBuf = ByteBuffer.allocateDirect(METER_WIDTH * METER_HEIGHT * 4).order(ByteOrder.nativeOrder());
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, meterFbo);
-        glViewport(0, 0, mw, mh);
-        draw(PhotoFilter.ORIGINAL, 0f, 0f, 0, true, 0f);
-        meterBuf.clear();
-        glReadPixels(0, 0, mw, mh, GL_RGBA, GL_UNSIGNED_BYTE, meterBuf);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        meterBuf.rewind();
-        return meterBuf;
+        glBindFramebuffer(GL_FRAMEBUFFER, analysisFbo);
+    }
+
+    private ByteBuffer readMeterPixels(boolean graded) {
+        try {
+            bindAnalysisBuffer();
+            glViewport(0, 0, METER_WIDTH, METER_HEIGHT);
+            draw(graded ? filter : PhotoFilter.ORIGINAL, graded ? wbWarmth : 0f, graded ? wbTint : 0f,
+                    0, true, 0f, 0, 0, METER_WIDTH, METER_HEIGHT);
+            meterBuf.clear();
+            glReadPixels(0, 0, METER_WIDTH, METER_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, meterBuf);
+            meterBuf.rewind();
+            return meterBuf;
+        } finally {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
     }
 
     private ByteBuffer readPixels(int width, int height, PhotoFilter selected, boolean applyWb, int rotation) {
@@ -528,7 +592,8 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
                 throw new IllegalStateException("Incomplete framebuffer " + width + "x" + height);
             }
             glViewport(0, 0, width, height);
-            draw(selected, applyWb ? wbWarmth : 0f, applyWb ? wbTint : 0f, rotation, true, 0f);
+            draw(selected, applyWb ? wbWarmth : 0f, applyWb ? wbTint : 0f,
+                    rotation, true, 0f, 0, 0, width, height);
             ByteBuffer bytes = ByteBuffer.allocateDirect(Math.multiplyExact(4, Math.multiplyExact(width, height)))
                     .order(ByteOrder.nativeOrder());
             glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
@@ -543,8 +608,9 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
     }
 
     private void draw(PhotoFilter selected, float warmth, float tint, int clockwise,
-                      boolean inverted, float split) {
+                      boolean inverted, float split, int offsetX, int offsetY, int width, int height) {
         glUseProgram(program);
+        glUniform4f(region, offsetX, offsetY, 1f / width, 1f / height);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTexture);
         glUniform1i(cameraImage, 0);
@@ -553,8 +619,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         glUniform2f(turn, (float) Math.cos(rad), (float) Math.sin(rad));
         glUniform1f(flipY, inverted ? -1f : 1f);
         glUniform1f(previewZoomLoc, Math.max(1f, previewZoom));
-        glUniform3f(grade, selected.highlights, selected.shadows, selected.desaturation);
-        glUniform3f(look, selected.vibrance, selected.monochrome ? 1f : 0f, selected.masterLook ? 1f : 0f);
+        glUniform2f(grade, selected.shadows, selected.highlights);
         glUniform2f(wbShift, warmth, tint);
         glUniform1f(splitPosLoc, split);
         glEnableVertexAttribArray(position);
@@ -628,12 +693,12 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             releaseInput();
             hasFrame = false;
             if (externalTexture != 0) glDeleteTextures(1, new int[]{externalTexture}, 0);
-            if (meterTex != 0) glDeleteTextures(1, new int[]{meterTex}, 0);
-            if (meterFbo != 0) glDeleteFramebuffers(1, new int[]{meterFbo}, 0);
+            if (analysisTex != 0) glDeleteTextures(1, new int[]{analysisTex}, 0);
+            if (analysisFbo != 0) glDeleteFramebuffers(1, new int[]{analysisFbo}, 0);
             if (program != 0) glDeleteProgram(program);
             externalTexture = 0;
-            meterTex = 0;
-            meterFbo = 0;
+            analysisTex = 0;
+            analysisFbo = 0;
             meterBuf = null;
             program = 0;
         });

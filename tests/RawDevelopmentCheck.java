@@ -102,12 +102,18 @@ public final class RawDevelopmentCheck {
 
     private static void checkFilters() {
         if (PhotoFilter.fromId("soft") != PhotoFilter.SOFT
-                || PhotoFilter.fromId("master") != PhotoFilter.MASTER
-                || PhotoFilter.fromId("mono") != PhotoFilter.MONO
+                || PhotoFilter.fromId("master") != PhotoFilter.CONTRAST
+                || PhotoFilter.fromId("detail") != PhotoFilter.CONTRAST
+                || PhotoFilter.fromId("mono") != PhotoFilter.ORIGINAL
+                || !PhotoFilter.labelForExif("Defined tones").equals("层次")
+                || !PhotoFilter.labelForExif("Master light").equals("光影")
+                || !PhotoFilter.labelForExif("Monochrome").equals("黑白")
                 || PhotoFilter.fromId(null) != PhotoFilter.ORIGINAL) {
             throw new AssertionError("Filter preference");
         }
         for (PhotoFilter filter : PhotoFilter.values()) {
+            if (PhotoFilter.fromId(filter.id) != filter || !PhotoFilter.labelForExif(filter.exif).equals(filter.label))
+                throw new AssertionError("Tone metadata " + filter);
             int previous = -1;
             for (int i=0; i < 256; i++) {
                 int input = 0xff000000 | i*0x010101;
@@ -121,24 +127,13 @@ public final class RawDevelopmentCheck {
         int softened = PhotoFilter.SOFT.apply(warm);
         if ((softened>>8&255) >= (warm>>8&255) || (softened>>16&255) <= (softened>>8&255)
                 || (softened>>8&255) <= (softened&255)) throw new AssertionError("Soft highlights and warm hue");
-        if ((PhotoFilter.DETAIL.apply(0xff555555)&255) >= 0x55
-                || (PhotoFilter.DETAIL.apply(0xffdddddd)&255) <= 0xdd) throw new AssertionError("Defined tones");
-        if ((PhotoFilter.MASTER.apply(0xff484848)&255) >= 0x48) throw new AssertionError("Master shadow anchor");
-        if ((PhotoFilter.MASTER.apply(0xff888888)&255) < 0x88) throw new AssertionError("Master crushed neutral midtone");
-        int masterBlue = PhotoFilter.MASTER.apply(0xff3060c8);
-        int origBlue = PhotoFilter.ORIGINAL.apply(0xff3060c8);
-        if ((masterBlue & 255) - (masterBlue >> 16 & 255) < (origBlue & 255) - (origBlue >> 16 & 255)) {
-            throw new AssertionError("Master blue depth weakened");
+        if ((PhotoFilter.CONTRAST.apply(0xff404040)&255) > 54
+                || (PhotoFilter.CONTRAST.apply(0xffc0c0c0)&255) < 200
+                || (PhotoFilter.SOFT.apply(0xff404040)&255) < 74
+                || (PhotoFilter.SOFT.apply(0xffc0c0c0)&255) > 182) throw new AssertionError("Insufficient tonal separation");
+        for (PhotoFilter f : PhotoFilter.values()) {
+            if (f.apply(0xff808080) != 0xff808080) throw new AssertionError("Middle grey moved");
         }
-        int masterWarm = PhotoFilter.MASTER.apply(0xffa86828);
-        if ((masterWarm >> 16 & 255) < 0xa8) {
-            throw new AssertionError("Master warm food midtone darkened: " + (masterWarm >> 16 & 255));
-        }
-        int mono = PhotoFilter.MONO.apply(0xffcc6633);
-        if ((mono >> 16 & 255) != (mono >> 8 & 255) || (mono >> 8 & 255) != (mono & 255)) {
-            throw new AssertionError("Monochrome filter retained color");
-        }
-
         BayerPipeline frame = frame(sensor(BAYER[0], new float[]{.60f,.72f,.72f,.46f},false), BAYER[0], UNIT, I);
         int original = pixels(frame,0,true,23,100)[0];
         int[] filtered = new int[1];
@@ -854,7 +849,7 @@ public final class RawDevelopmentCheck {
         opt.equivalentMm = 23f;
         opt.iso = 133;
         opt.sceneEv = 9.0f;
-        opt.filter = PhotoFilter.MASTER;
+        opt.filter = PhotoFilter.CONTRAST;
         int[] out = new int[w * h];
         pipe.render(0, opt, (px, ox, oy, pw, ph) -> {
             for (int r = 0; r < ph; r++) System.arraycopy(px, r * pw, out, (oy + r) * w + ox, pw);

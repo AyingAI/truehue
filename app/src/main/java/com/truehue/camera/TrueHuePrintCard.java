@@ -5,7 +5,6 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
 import android.graphics.Paint;
@@ -20,13 +19,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Date;
-import java.util.List;
 import java.util.Locale;
 
-/** Generates TrueHue archival swatch print cards ("色票印样") with real extracted scene palettes. */
+/** Generates TrueHue archival swatch print cards ("色卡") with real extracted scene palettes. */
 final class TrueHuePrintCard {
     private TrueHuePrintCard() {}
 
@@ -41,94 +37,54 @@ final class TrueHuePrintCard {
         });
     }
 
-    /** Extracts distinct representative scene colors sorted from deep shadow to luminous highlight. */
-    static int[] extractPalette(Bitmap softwarePhoto, int count) {
-        int sampleW = 72;
-        int sampleH = Math.max(16, Math.round(sampleW * (float) softwarePhoto.getHeight() / Math.max(1, softwarePhoto.getWidth())));
-        Bitmap small = Bitmap.createScaledBitmap(softwarePhoto, sampleW, sampleH, true);
-        int[] pixels = new int[sampleW * sampleH];
-        small.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH);
-        if (small != softwarePhoto) small.recycle();
-
-        // Quantize into 16x16x16 bins to find dominant clusters quickly
-        int[] binCounts = new int[4096];
-        long[] sumR = new long[4096];
-        long[] sumG = new long[4096];
-        long[] sumB = new long[4096];
-        for (int c : pixels) {
-            int r = Color.red(c), g = Color.green(c), b = Color.blue(c);
-            int key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
-            binCounts[key]++;
-            sumR[key] += r;
-            sumG[key] += g;
-            sumB[key] += b;
-        }
-
-        List<int[]> candidates = new ArrayList<>();
-        for (int k = 0; k < 4096; k++) {
-            if (binCounts[k] <= 0) continue;
-            int n = binCounts[k];
-            int r = (int) (sumR[k] / n);
-            int g = (int) (sumG[k] / n);
-            int b = (int) (sumB[k] / n);
-            int max = Math.max(r, Math.max(g, b));
-            int min = Math.min(r, Math.min(g, b));
-            float chromaWeight = 1f + 0.85f * ((max - min) / 255f);
-            candidates.add(new int[]{Math.round(n * chromaWeight), Color.rgb(r, g, b)});
-        }
-        candidates.sort((a, b) -> Integer.compare(b[0], a[0]));
-
-        List<Integer> picked = new ArrayList<>();
-        float minDistSq = 46f * 46f;
-        for (int pass = 0; pass < 3 && picked.size() < count; pass++) {
-            float threshold = minDistSq * (pass == 0 ? 1f : pass == 1 ? 0.45f : 0.12f);
-            for (int[] cand : candidates) {
-                if (picked.size() >= count) break;
-                int color = cand[1];
-                boolean distinct = true;
-                for (int existing : picked) {
-                    if (colorDistSq(color, existing) < threshold) {
-                        distinct = false;
-                        break;
-                    }
-                }
-                if (distinct) picked.add(color);
+    static final class Samples {
+        final int[] colors;
+        final int selected;
+        // Both getPixel and getPixels return packed sRGB. The labels,
+        // rendered chips and clipboard must all use these same eight-bit values.
+        Samples(int[] colors, int picked) {
+            this.colors = colors;
+            if (picked == 0) {
+                selected = -1;
+            } else {
+                selected = ScenePalette.nearest(colors, picked);
+                colors[selected] = picked;
             }
         }
-        while (picked.size() < count) {
-            picked.add(picked.isEmpty() ? 0xff403d39 : picked.get(picked.size() - 1));
+    }
+
+    static Samples extractPalette(Bitmap photo, ScenePalette.Point point) {
+        int w = photo.getWidth(), h = photo.getHeight();
+        Bitmap small = Bitmap.createScaledBitmap(photo, 72, Math.max(1, Math.round(72f * h / w)), true);
+        int[] pixels = new int[small.getWidth() * small.getHeight()];
+        small.getPixels(pixels, 0, small.getWidth(), 0, 0, small.getWidth(), small.getHeight());
+        if (small != photo) small.recycle();
+        return new Samples(ScenePalette.extract(pixels), point == null ? 0 : samplePatch(photo, point));
+    }
+
+    private static int samplePatch(Bitmap photo, ScenePalette.Point point) {
+        int w = photo.getWidth(), h = photo.getHeight();
+        int x = Math.round(point.x * (w - 1)), y = Math.round(point.y * (h - 1));
+        // Convert each pixel before averaging, as the live sRGB readout does.
+        // Averaging P3 first can give a different HEX near gamut boundaries.
+        int[] pixels = new int[25];
+        int n = 0;
+        for (int j = y - 2; j <= y + 2; j++) {
+            for (int i = x - 2; i <= x + 2; i++) {
+                pixels[n++] = photo.getPixel(Math.max(0, Math.min(w - 1, i)), Math.max(0, Math.min(h - 1, j)));
+            }
         }
-
-        int[] out = new int[count];
-        for (int i = 0; i < count; i++) out[i] = picked.get(i);
-        // Sort by perceptual luminance from deep shadow to highlight
-        Integer[] boxed = new Integer[count];
-        for (int i = 0; i < count; i++) boxed[i] = out[i];
-        Arrays.sort(boxed, (a, b) -> Float.compare(luma(a), luma(b)));
-        for (int i = 0; i < count; i++) out[i] = boxed[i];
-        return out;
+        return ScenePalette.average(pixels);
     }
 
-    private static float luma(int c) {
-        return 0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c);
-    }
-
-    private static float colorDistSq(int a, int b) {
-        float dr = Color.red(a) - Color.red(b);
-        float dg = Color.green(a) - Color.green(b);
-        float db = Color.blue(a) - Color.blue(b);
-        return 2.0f * dr * dr + 4.0f * dg * dg + 3.0f * db * db;
-    }
-
-    /** Renders a museum-grade TrueHue Color-Swatch Print Card ("色票印样"). */
     static Bitmap renderCard(Bitmap softwarePhoto, PhotoStore.PhotoMeta meta, long takenAt,
-                             int[] palette, boolean darkPaper) {
+                             Samples samples, boolean darkPaper) {
         int cardW = 1440;
         int margin = 84;
         int photoW = cardW - 2 * margin;
         int photoH = Math.max(240, Math.round(photoW * (float) softwarePhoto.getHeight() / Math.max(1, softwarePhoto.getWidth())));
         int topPad = 88;
-        int footerH = 264;
+        int footerH = 506;
         int cardH = topPad + photoH + footerH;
 
         ColorSpace cs = softwarePhoto.getColorSpace();
@@ -141,7 +97,6 @@ final class TrueHuePrintCard {
         int ink = darkPaper ? 0xfff4f1ea : 0xff1b1a18;
         int muted = darkPaper ? 0xff9b968e : 0xff6d685f;
         int borderCol = darkPaper ? 0xff312e2a : 0xffdad3c5;
-        int accentCol = 0xffe89b3c;
 
         canvas.drawColor(paperBg);
 
@@ -161,38 +116,46 @@ final class TrueHuePrintCard {
         paint.setColor(borderCol);
         canvas.drawRect(photoRect, paint);
 
-        // 5 real scene color swatches ("此刻的光 · 本色色票")
-        int swatchesTop = topPad + photoH + 44;
-        int swatchCount = palette != null ? palette.length : 0;
+        // The hand-picked tab extends below the row, so it can also be found by shape.
+        int swatchesTop = topPad + photoH + 38;
         int swatchGap = 18;
-        int swatchW = 72;
-        int swatchH = 38;
+        int swatchW = (photoW - 4 * swatchGap) / 5;
+        int swatchH = 160;
         RectF swatchRect = new RectF();
-        for (int i = 0; i < swatchCount; i++) {
+        for (int i = 0; i < samples.colors.length; i++) {
             float x = margin + i * (swatchW + swatchGap);
-            swatchRect.set(x, swatchesTop, x + swatchW, swatchesTop + swatchH);
+            boolean marked = i == samples.selected;
+            swatchRect.set(x, swatchesTop, x + swatchW, swatchesTop + swatchH + (marked ? 45 : 0));
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(palette[i]);
-            canvas.drawRoundRect(swatchRect, 6f, 6f, paint);
+            paint.setColor(samples.colors[i]);
+            canvas.drawRect(swatchRect, paint);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(1.5f);
             paint.setColor(darkPaper ? 0x33ffffff : 0x24000000);
-            canvas.drawRoundRect(swatchRect, 6f, 6f, paint);
+            canvas.drawRect(swatchRect, paint);
+            if (marked) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(ink);
+                canvas.drawCircle(swatchRect.centerX(), swatchRect.bottom + 23, 6, paint);
+            }
         }
 
-        // Swatch caption on right aligned with swatches
+        // Leave the photo in its original gamut. Label the sRGB colour chips on
+        // the paper, never across the photograph or over the sample itself.
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(muted);
-        paint.setTextSize(22f);
-        paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setColor(ink);
+        paint.setTypeface(Typeface.MONOSPACE);
+        paint.setTextSize(38f);
+        for (int i = 0; i < samples.colors.length; i++) {
+            float x = margin + i * (swatchW + swatchGap) + swatchW / 2f;
+            canvas.drawText(ScenePalette.hex(samples.colors[i]), x, swatchesTop + swatchH + 123, paint);
+        }
+        paint.setTextAlign(Paint.Align.LEFT);
         String dateStr = takenAt > 0
-                ? new SimpleDateFormat("yyyy.MM.dd · HH:mm", Locale.ROOT).format(new Date(takenAt))
-                : "TRUEHUE ARCHIVE";
-        float dateW = paint.measureText(dateStr);
-        canvas.drawText(dateStr, cardW - margin - dateW, swatchesTop + 27f, paint);
-
-        // Editorial divider line
-        int ruleY = swatchesTop + swatchH + 34;
+                ? new SimpleDateFormat("yyyy.MM.dd  ·  HH:mm", Locale.ROOT).format(new Date(takenAt))
+                : "TRUEHUE";
+        int ruleY = swatchesTop + swatchH + 155;
         paint.setColor(borderCol);
         paint.setStrokeWidth(1.5f);
         canvas.drawLine(margin, ruleY, cardW - margin, ruleY, paint);
@@ -206,19 +169,22 @@ final class TrueHuePrintCard {
         String brand = "本色 · TrueHue";
         canvas.drawText(brand, margin, textY, paint);
 
-        String lookTag = meta != null ? meta.modeLabel + " · " + meta.look + (meta.ultraHdr ? " · 亮彩" : "") : "原彩";
-        paint.setColor(accentCol);
+        String lookTag = meta == null ? "" : meta.modeLabel
+                + (meta.look.isEmpty() || meta.modeLabel.equals(meta.look) ? "" : " · " + meta.look)
+                + (meta.ultraHdr ? " · 亮彩" : "");
+        paint.setColor(muted);
         paint.setTextSize(23f);
         paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-        canvas.drawText(lookTag, margin, textY + 38f, paint);
+        canvas.drawText("HEX · sRGB" + (lookTag.isEmpty() ? "" : "   /   " + lookTag), margin, textY + 38f, paint);
 
         // Right EXIF summary in tabular numerals
-        String exif = meta != null && !meta.summary.isEmpty() ? meta.summary : "Display P3 · TrueHue Optical";
+        String exif = meta != null && !meta.summary.isEmpty() ? meta.summary : "";
         paint.setColor(muted);
         paint.setTextSize(25f);
         paint.setFontFeatureSettings("tnum");
+        canvas.drawText(dateStr, cardW - margin - paint.measureText(dateStr), textY, paint);
         float exifW = paint.measureText(exif);
-        canvas.drawText(exif, cardW - margin - exifW, textY + 8f, paint);
+        canvas.drawText(exif, cardW - margin - exifW, textY + 38f, paint);
 
         return card;
     }
@@ -235,17 +201,17 @@ final class TrueHuePrintCard {
         ContentResolver resolver = context.getContentResolver();
         Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
         Uri uri = resolver.insert(collection, values);
-        if (uri == null) throw new IOException("无法保存印样");
+        if (uri == null) throw new IOException("无法保存色卡");
         boolean published = false;
         try {
             try (OutputStream out = resolver.openOutputStream(uri, "w")) {
                 if (out == null || !card.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
-                    throw new IOException("编码印样失败");
+                    throw new IOException("编码色卡失败");
                 }
             }
             values.clear();
             values.put(MediaStore.Images.Media.IS_PENDING, 0);
-            resolver.update(uri, values, null, null);
+            if (resolver.update(uri, values, null, null) < 1) throw new IOException("色卡未发布");
             published = true;
             return uri;
         } finally {
@@ -258,19 +224,22 @@ final class TrueHuePrintCard {
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建缓存目录");
         File[] old = dir.listFiles();
         if (old != null) {
+            // A second share must not remove the first recipient's attachment
+            // while that app is still loading it.
+            long expired = System.currentTimeMillis() - 60 * 60 * 1000L;
             for (File f : old) {
-                // Keep share cache clean
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+                if (f.getName().startsWith("TH_Print_") && f.lastModified() < expired) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
             }
         }
-        String name = "TH_Print_" + System.currentTimeMillis() + ".jpg";
-        File outFile = new File(dir, name);
+        File outFile = File.createTempFile("TH_Print_", ".jpg", dir);
         try (FileOutputStream fos = new FileOutputStream(outFile)) {
             if (!card.compress(Bitmap.CompressFormat.JPEG, 95, fos)) {
-                throw new IOException("编码分享印样失败");
+                throw new IOException("编码分享色卡失败");
             }
         }
-        return PrintShareProvider.uriForFile(context, name);
+        return PrintShareProvider.uriForFile(context, outFile.getName());
     }
 }

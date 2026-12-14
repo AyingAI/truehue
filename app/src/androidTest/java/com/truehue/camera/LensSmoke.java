@@ -24,7 +24,10 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.view.Choreographer;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.ViewGroup;
 import android.view.inspector.WindowInspector;
 import android.widget.ScrollView;
@@ -68,6 +71,9 @@ public final class LensSmoke extends Instrumentation {
         Map<String, ?> before = new HashMap<>(prefs.getAll());
         String[] choices = args.getString("lenses", "主摄,超广角,长焦").split(",");
         boolean includeDng = Boolean.parseBoolean(args.getString("dng", "true"));
+        boolean allDng = Boolean.parseBoolean(args.getString("allDng", "false"));
+        boolean pickerOnly = Boolean.parseBoolean(args.getString("pickerOnly", "false"));
+        boolean framingOnly = Boolean.parseBoolean(args.getString("framingOnly", "false"));
         boolean paired = Boolean.parseBoolean(args.getString("compare", "false"));
         boolean exposureOnly = Boolean.parseBoolean(args.getString("exposureOnly", "false"));
         boolean panelsOnly = Boolean.parseBoolean(args.getString("panelsOnly", "false"));
@@ -76,7 +82,7 @@ public final class LensSmoke extends Instrumentation {
         int code = Activity.RESULT_OK;
         MainActivity activity = null;
         try {
-            prefs.edit().putBoolean("sameFrame", false).putBoolean("liveRaw", !exposureOnly && !panelsOnly && !regressionsOnly)
+            prefs.edit().putBoolean("sameFrame", false).putBoolean("liveRaw", !exposureOnly && !panelsOnly && !regressionsOnly && !pickerOnly)
                     .putBoolean("multiFrame", !regressionsOnly).putBoolean("ultraHdr", android.os.Build.VERSION.SDK_INT >= 34)
                     .putBoolean("keepDng", includeDng && !regressionsOnly).putBoolean("guideShown", !panelsOnly)
                     .putString("photoFilter", PhotoFilter.ORIGINAL.id).commit();
@@ -93,7 +99,13 @@ public final class LensSmoke extends Instrumentation {
                 comparison.setBoolean(launched, true);
             }
             CameraScreen ui = onUi(() -> (CameraScreen) ((ViewGroup) launched.findViewById(android.R.id.content)).getChildAt(0));
-            if (regressionsOnly) {
+            if (pickerOnly) {
+                verifyPickupTiming(launched, ui);
+                out.putString("result", "Live pickup checks passed. Times end at UI draw, not physical display.");
+            } else if (framingOnly) {
+                verifyFraming(launched, ui);
+                out.putString("result", "Stable framing, lens changes, exposure and RAW preference passed.");
+            } else if (regressionsOnly) {
                 verifyReleaseRegressions(launched, ui);
                 out.putString("result", "Capture ownership, album paging and deletion, and DNG recovery passed.");
             } else if (exposureOnly) {
@@ -110,8 +122,8 @@ public final class LensSmoke extends Instrumentation {
                 }
             } else {
                 for (int i = 0; i < choices.length; i++) {
-                    checkLens(target, prefs, ui, choices[i], includeDng && (paired || i == 0), paired);
-                    if (includeDng && !paired && i == 0 && choices.length > 1) toggleDng(ui);
+                    checkLens(target, prefs, ui, choices[i], includeDng && (allDng || paired || i == 0), paired);
+                    if (includeDng && !allDng && !paired && i == 0 && choices.length > 1) toggleDng(ui);
                 }
                 out.putString("result", "All requested lenses passed.");
             }
@@ -137,6 +149,220 @@ public final class LensSmoke extends Instrumentation {
         }
     }
 
+    private Rect finderBounds(CameraScreen ui) {
+        Rect r = new Rect(0, 0, ui.viewport.getWidth(), ui.viewport.getHeight());
+        ui.offsetDescendantRectToMyCoords(ui.viewport, r);
+        return r;
+    }
+
+    // Connected-device timing, intentionally separate from photo capture tests.
+    // Feed events on display ticks. Measure only when the exact point is about to
+    // draw with its own HEX. Report coalesced moves too, not just the fast ones.
+    private void verifyPickupTiming(MainActivity activity, CameraScreen ui) throws Exception {
+        await("取景就绪", () -> onUi(ui.shutter::isEnabled), ui);
+        Rect bounds = onUi(() -> finderBounds(ui));
+        onUi(ui.pickupButton::performClick);
+        await("拾色首帧", () -> onUi(() -> ui.pickReadout.isEnabled()
+                && field(ui.pickReadout, "drawnCode") != null), ui);
+        class Stroke implements Choreographer.FrameCallback, ViewTreeObserver.OnDrawListener {
+            final CountDownLatch done = new CountDownLatch(1);
+            final List<Long> samples = new ArrayList<>();
+            final int steps;
+            final boolean sequential;
+            boolean stopped, waiting;
+            int sent;
+            long first, last, previousDraw, longestGap, down, released;
+            Object goal;
+
+            Stroke(int steps, boolean sequential) {
+                this.steps = steps;
+                this.sequential = sequential;
+            }
+
+            void start() {
+                ui.viewport.getViewTreeObserver().addOnDrawListener(this);
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+
+            @Override public void doFrame(long frameTimeNanos) {
+                if (stopped || sent == steps) return;
+                float f = sent / (steps - 1f);
+                float x = sequential ? (sent % 2 == 0 ? .09f : .91f) : .08f + .84f * f;
+                float y = sequential ? .08f + .84f * f : .49f + .18f * (float)Math.sin(6 * Math.PI * f);
+                int action = sent == 0 ? MotionEvent.ACTION_DOWN
+                        : sent == steps - 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+                long now = SystemClock.uptimeMillis();
+                if (sent == 0) down = now;
+                MotionEvent event = MotionEvent.obtain(down, now, action,
+                        x * ui.viewport.getWidth(), y * ui.viewport.getHeight(), 0);
+                last = System.nanoTime();
+                if (sent == 0) first = previousDraw = last;
+                ui.viewport.dispatchTouchEvent(event);
+                event.recycle();
+                sent++;
+                goal = field(activity, "pickup");
+                waiting = true;
+                if (!sequential && sent < steps) Choreographer.getInstance().postFrameCallback(this);
+            }
+
+            @Override public void onDraw() {
+                if (!waiting || stopped || goal == null || !ui.pickReadout.isEnabled()
+                        || field(ui.light.loupe, "sampled") != goal) return;
+                if (!field(ui.light.loupe, "color").equals(field(ui.pickReadout, "displayed"))) return;
+                long end = System.nanoTime();
+                waiting = false;
+                samples.add(end - last);
+                longestGap = Math.max(longestGap, end - previousDraw);
+                previousDraw = end;
+                if (sent == steps) {
+                    released = end - last;
+                    done.countDown();
+                } else if (sequential) Choreographer.getInstance().postFrameCallback(this);
+            }
+
+            void stop() {
+                stopped = true;
+                Choreographer.getInstance().removeFrameCallback(this);
+                ui.viewport.getViewTreeObserver().removeOnDrawListener(this);
+            }
+
+            void report() {
+                int n = samples.size();
+                samples.sort(null);
+                if (n < 2) throw new AssertionError("拖动期间没有持续更新");
+                sendLine(String.format(Locale.ROOT,
+                        "%s · 有效绘制 %d/%d · %.1f 次/秒 · 输入到绘制 P50 %.1f / P95 %.1f ms · 最长间隔 %.1f ms · 松手 %.1f ms",
+                        sequential ? "跨区跳转" : "连续拖动", n, steps, (n - 1) * 1e9 / (previousDraw - first),
+                        samples.get((n - 1) / 2) / 1e6, samples.get((int)Math.ceil(n * .95) - 1) / 1e6,
+                        longestGap / 1e6, released / 1e6));
+            }
+        }
+        for (Stroke stroke : new Stroke[]{new Stroke(40, true), new Stroke(180, false)}) {
+            runOnMainSync(stroke::start);
+            try {
+                if (!stroke.done.await(15, TimeUnit.SECONDS)) throw new AssertionError("未画出松手位置的色号");
+            } finally {
+                runOnMainSync(stroke::stop);
+            }
+            stroke.report();
+        }
+        boolean held = onUi(() -> {
+            ColorCodeBar bar = ui.pickReadout;
+            String visible = (String) field(bar, "drawnCode");
+            if (visible == null) return false;
+            ScenePalette.Point here = (ScenePalette.Point) field(activity, "pickup");
+            int previous = bar.drawnColorFor(here);
+            if (previous == 0 || bar.drawnColorFor(new ScenePalette.Point(.1f, .1f)) != 0) return false;
+            int changed = previous ^ 0x00ffffff;
+            bar.display(here, changed);
+            if (bar.drawnColorFor(here) != previous) return false;
+            long time = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, 8, 8, 0);
+            bar.dispatchTouchEvent(down);
+            bar.display(here, changed);
+            boolean frozen = visible.equals(field(bar, "code"));
+            // Cancel so timing checks never overwrite the user's clipboard.
+            down.setAction(MotionEvent.ACTION_CANCEL);
+            bar.dispatchTouchEvent(down);
+            down.recycle();
+            return frozen;
+        });
+        if (!held) throw new AssertionError("没有固定按下前可见的色号");
+        onUi(ui.pickupButton::performClick);
+        waitForIdleSync();
+        if (!onUi(() -> bounds.equals(finderBounds(ui)) && !ui.pickReadout.isShown()
+                && field(activity, "pickup") == null)) throw new AssertionError("退出拾色后取景状态异常");
+    }
+
+    private void verifyFraming(MainActivity activity, CameraScreen ui) {
+        await("取景就绪", () -> onUi(ui.shutter::isEnabled), ui);
+        Object renderer = onUi(() -> field(activity, "renderer"));
+        Object surface = onUi(() -> field(activity, "surface"));
+        Object session = onUi(() -> field(activity, "run"));
+        Object selected = onUi(() -> field(activity, "selectedLens"));
+        Object raw = onUi(() -> field(activity, "keepDng"));
+        onUi(() -> {
+            invoke(activity, "applyUserEv", new Class<?>[]{float.class}, 0.7f);
+            invoke(activity, "applyContinuousZoom", new Class<?>[]{float.class, boolean.class}, 1.1f, false);
+            return null;
+        });
+        waitForIdleSync();
+        Rect bounds = onUi(() -> finderBounds(ui));
+        Object zoom = onUi(() -> field(activity, "currentZoomFactor"));
+        Object digital = onUi(() -> field(activity, "currentDigitalZoom"));
+        onUi(ui.pickupButton::performClick);
+        await("拾色放大镜实时采样", () -> onUi(() -> ui.light.loupe.isShown()
+                && Boolean.TRUE.equals(field(ui.light.loupe, "filled"))), ui);
+        onUi(() -> {
+            long t = android.os.SystemClock.uptimeMillis();
+            for (int a : new int[]{android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_MOVE,
+                    android.view.MotionEvent.ACTION_UP}) {
+                float y = a == android.view.MotionEvent.ACTION_DOWN ? .20f : .73f;
+                android.view.MotionEvent e = android.view.MotionEvent.obtain(t, t, a,
+                        ui.viewport.getWidth() * .34f, ui.viewport.getHeight() * y, 0);
+                ui.viewport.dispatchTouchEvent(e);
+                e.recycle();
+            }
+            return null;
+        });
+        await("松手位置的色号", () -> onUi(() -> ui.pickReadout.isEnabled()
+                && field(ui.light.loupe, "sampled") == field(activity, "pickup")), ui);
+        if (!onUi(() -> {
+            ScenePalette.Point p = (ScenePalette.Point) field(activity, "pickup");
+            return Math.abs(p.x - .34f) < .001f && Math.abs(p.y - .73f) < .001f
+                    && Math.abs((float) field(activity, "userEvBias") - .7f) < .001f
+                    && bounds.equals(finderBounds(ui)) && session.equals(field(activity, "run"))
+                    && zoom.equals(field(activity, "currentZoomFactor")) && ui.shutter.isEnabled();
+        })) throw new AssertionError("拾色改变了亮度、镜头或构图");
+        if (!onUi(() -> ui.pickReadout.isEnabled() && ui.pickReadout.isShown()
+                && ui.pickReadout.getContentDescription().toString().matches(".*#[0-9A-F]{6}"))) {
+            throw new AssertionError("拾色时缺少可复制的 HEX 色号");
+        }
+        onUi(ui.pickupButton::performClick);
+        if (!onUi(() -> !ui.pickReadout.isShown() && !ui.pickReadout.isEnabled() && !ui.light.loupe.isShown() && field(activity, "pickup") == null))
+            throw new AssertionError("收起色扇后取样点仍在");
+        onUi(ui.filterButton::performClick);
+        await("同一画面的三档影调", () -> onUi(() -> ui.filterBar.getChildCount() == 3
+                && field(ui, "toneSamples") != null && hasText("光线太硬") && hasText("日常记录")
+                && hasText("画面偏灰")), ui);
+        for (PhotoFilter style : new PhotoFilter[]{PhotoFilter.SOFT, PhotoFilter.ORIGINAL,
+                PhotoFilter.CONTRAST, PhotoFilter.ORIGINAL}) {
+            onUi(() -> ui.filterBar.getChildAt(style.ordinal()).performClick());
+            waitForIdleSync();
+            if (!onUi(() -> style == field(activity, "filter") && bounds.equals(finderBounds(ui))
+                    && session.equals(field(activity, "run")) && selected.equals(field(activity, "selectedLens"))
+                    && zoom.equals(field(activity, "currentZoomFactor"))
+                    && digital.equals(field(activity, "currentDigitalZoom"))
+                    && raw.equals(field(activity, "keepDng"))
+                    && ui.rawPreview.getVisibility() != View.VISIBLE)) {
+                throw new AssertionError("切换风格改变了构图、镜头或底片状态 " + style);
+            }
+        }
+        onUi(ui.filterButton::performClick);
+        waitForIdleSync();
+        if (!onUi(() -> bounds.equals(finderBounds(ui)) && field(ui, "toneSamples") == null))
+            throw new AssertionError("收起面板后构图改变或缩略图仍在");
+        if (onUi(() -> ui.lensBar.getChildCount()) < 2) return;
+        for (int i : new int[]{0, onUi(() -> ui.lensBar.getChildCount()) - 1}) {
+            long start = SystemClock.elapsedRealtime();
+            onUi(() -> ui.lensBar.getChildAt(i).performClick());
+            await("新镜头首帧", () -> onUi(() -> ui.shutter.isEnabled()
+                    && ui.lensBar.getChildAt(i).getTag().equals(field(activity, "selectedLens"))), ui);
+            if (!onUi(() -> renderer == field(activity, "renderer") && surface == field(activity, "surface")
+                    && Float.valueOf(0.7f).equals(field(activity, "userEvBias"))
+                    && raw.equals(field(activity, "keepDng")))) throw new AssertionError("切镜重建取景器或重置设置");
+            sendLine("切镜至首帧（含轮询等待） " + (SystemClock.elapsedRealtime() - start) + " ms");
+        }
+        onUi(() -> {
+            ui.lensBar.getChildAt(0).performClick();
+            ui.lensBar.getChildAt(ui.lensBar.getChildCount() - 1).performClick();
+            ui.lensBar.getChildAt(0).performClick();
+            return null;
+        });
+        await("快速连点以最后一次为准", () -> onUi(() -> ui.shutter.isEnabled()
+                && ui.lensBar.getChildAt(0).getTag().equals(field(activity, "selectedLens"))), ui);
+    }
+
     private void verifyReleaseRegressions(MainActivity activity, CameraScreen ui) throws Exception {
         ContentResolver resolver = activity.getContentResolver();
         List<Uri> fixtures = new ArrayList<>();
@@ -154,9 +380,13 @@ public final class LensSmoke extends Instrumentation {
             fixtures.add(negative);
             Uri backup = insertFixture(resolver, null, "DCIM/TrueHue/Archive/", dngName, date);
             fixtures.add(backup);
+            if (!PhotoStore.hasPublishedDng(resolver, oldest)
+                    || PhotoStore.hasPublishedDng(resolver, fixtures.get(1))) {
+                throw new AssertionError("相册没有按同目录同名底片识别 RAW");
+            }
             sendLine("分页与相册操作");
             Uri first = PhotoStore.listPhotos(activity, 1).get(0).uri;
-            viewer = onUi(() -> PhotoViewer.open(activity, ui, first, false, new PhotoViewer.Host() {
+            viewer = onUi(() -> PhotoViewer.open(activity, ui, first, true, new PhotoViewer.Host() {
                 @Override public void onShare(Uri uri) { throw new AssertionError("加载期间触发了分享"); }
                 @Override public void onOpenInGallery(Uri uri) { throw new AssertionError("加载期间打开了系统相册"); }
                 @Override public void onLibraryChanged(Uri uri, long takenAt) {}
@@ -164,6 +394,13 @@ public final class LensSmoke extends Instrumentation {
                 @Override public void onDismiss() {}
             }));
             PhotoViewer album = viewer;
+            await("显影时载入相册目录", () -> onUi(() -> albumSize(album) >= 60), ui);
+            if (!onUi(() -> field(album, "displayedUri") == null
+                    && !((TextView) field(album, "shareButton")).isEnabled()
+                    && !((TextView) field(album, "deleteButton")).isEnabled())) {
+                throw new AssertionError("显影期间可误操作上一张照片");
+            }
+            runOnMainSync(() -> album.onPhotoSaved(first, date, false));
             await("首屏照片", () -> onUi(() -> first.equals(field(album, "displayedUri")) && albumSize(album) >= 60), ui);
             onUi(() -> {
                 invoke(album, "showIndex", new Class<?>[]{int.class, int.class}, 5, 0);
@@ -186,7 +423,14 @@ public final class LensSmoke extends Instrumentation {
             if (!onUi(() -> albumSize(album) > 200 && albumContains(album, oldest))) {
                 throw new AssertionError("相册无法浏览第 200 张之后的照片");
             }
+            PhotoStore.rememberPick(activity, oldest, new ScenePalette.Point(.25f, .75f), 0xff000000);
+            if (PhotoStore.pickedPreview(activity, oldest) != 0xff000000
+                    || PhotoStore.pickedPoint(activity, oldest) == null
+                    || PhotoStore.pickedPreview(activity, first) != 0) {
+                throw new AssertionError("拾色记录没有与照片对应");
+            }
             if (PhotoStore.deletePhoto(activity, oldest) != PhotoStore.DeleteResult.DELETED
+                    || PhotoStore.pickedPreview(activity, oldest) != 0 || PhotoStore.pickedPoint(activity, oldest) != null
                     || mediaExists(resolver, oldest) || mediaExists(resolver, negative) || !mediaExists(resolver, backup)) {
                 throw new AssertionError("删除操作未正确处理同名底片");
             }
@@ -335,27 +579,27 @@ public final class LensSmoke extends Instrumentation {
     }
 
     private void verifyFilters(Context context, SharedPreferences prefs, CameraScreen ui) throws Exception {
-        await("滤镜入口", () -> onUi(ui.filterButton::isEnabled), ui);
+        await("影调入口", () -> onUi(ui.filterButton::isEnabled), ui);
         screenshot(context, "finder");
         onUi(() -> { ui.filterButton.performClick(); return null; });
         clickDialogText("柔光");
         await("选中柔光", () -> PhotoFilter.SOFT.id.equals(prefs.getString("photoFilter", "")), ui);
-        if (!onUi(() -> ui.shutter.isEnabled() && hasText("层次")))
-            throw new AssertionError("滤镜选项挡住了快门");
+        if (!onUi(() -> ui.shutter.isEnabled() && hasText("画面偏灰")))
+            throw new AssertionError("影调选项挡住了快门");
         screenshot(context, "filters");
         verifyFilteredPhoto(context, prefs, ui, PhotoFilter.SOFT, "TrueHue RAW");
         if (!getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)) {
             throw new AssertionError("系统返回操作不可用");
         }
-        await("返回焦距选择", () -> onUi(() -> !hasText("层次") && ui.lensBar.isShown()), ui);
+        await("返回焦距选择", () -> onUi(() -> !hasText("画面偏灰") && ui.lensBar.isShown()), ui);
 
         onUi(() -> { ui.mode.performClick(); return null; });
         clickDialogText("极速快拍");
         clickDialogText("完成");
         await("同取景就绪", () -> prefs.getBoolean("sameFrame", false), ui);
         onUi(() -> { ui.filterButton.performClick(); return null; });
-        clickDialogText("层次");
-        verifyFilteredPhoto(context, prefs, ui, PhotoFilter.DETAIL, "TrueHue Preview");
+        clickDialogText("光影");
+        verifyFilteredPhoto(context, prefs, ui, PhotoFilter.CONTRAST, "TrueHue Preview");
     }
 
     private void verifyFilteredPhoto(Context context, SharedPreferences prefs, CameraScreen ui,
@@ -363,13 +607,13 @@ public final class LensSmoke extends Instrumentation {
         String old = prefs.getString("last", "");
         long start = SystemClock.elapsedRealtime();
         onUi(() -> { ui.shutter.performClick(); return null; });
-        await("滤镜成片落盘", () -> !old.equals(prefs.getString("last", "")), ui);
+        await("影调成片落盘", () -> !old.equals(prefs.getString("last", "")), ui);
         Uri uri = Uri.parse(prefs.getString("last", ""));
         try (InputStream in = context.getContentResolver().openInputStream(uri)) {
             ExifInterface exif = new ExifInterface(in);
             if (!filter.exif.equals(exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION))
                     || !software.equals(exif.getAttribute(ExifInterface.TAG_SOFTWARE))) {
-                throw new AssertionError("照片未记录当前滤镜和拍摄来源");
+                throw new AssertionError("照片未记录当前影调和拍摄来源");
             }
         }
         sendLine(software + " | " + filter.id + " | " + (SystemClock.elapsedRealtime() - start) + " ms | " + uri);
@@ -388,16 +632,18 @@ public final class LensSmoke extends Instrumentation {
             verifyHeaderTargets(compact);
             return null;
         });
-        if (!firstLaunch) onUi(() -> { ui.helpButton.performClick(); return null; });
-        await("新手指南", () -> onUi(() -> hasText("本色相机 · 新手指南")), ui);
-        verifyGuideFooter("知道了，开始拍照");
-        screenshot(context, "guide");
-        clickDialogText("知道了，开始拍照");
-        if (!waitFor(4000, () -> onUi(() -> !hasText("本色相机 · 新手指南"))))
-            throw new AssertionError("新手指南未关闭");
+        if (firstLaunch && onUi(() -> hasText("新手指南") || hasText("返回设置"))) {
+            throw new AssertionError("首次取景不应被指南遮挡");
+        }
         boolean proInfo = prefs.getBoolean("showProInfo", false);
         boolean histogram = prefs.getBoolean("showHistogram", false);
         onUi(() -> { ui.mode.performClick(); return null; });
+        clickDialogText("新手指南");
+        await("新手指南", () -> onUi(() -> hasText("返回设置")), ui);
+        verifyGuideFooter("返回设置");
+        screenshot(context, "guide");
+        clickDialogText("返回设置");
+        await("从指南返回设置", () -> onUi(() -> !hasText("返回设置") && hasText("完成")), ui);
         String version = "版本 " + context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
         await("设置显示安装版本", () -> onUi(() -> {
             TextView label = dialogText(version);
@@ -431,14 +677,14 @@ public final class LensSmoke extends Instrumentation {
             await("暗房灯箱", () -> onUi(() -> hasText("暗房灯箱")), ui);
             screenshot(context, "lighttable");
             onUi(() -> clickContentDesc("返回单张查看"));
-            await("返回单张", () -> onUi(() -> hasText("色票印样")), ui);
-            clickDialogText("色票印样");
-            await("色票印样就绪", () -> onUi(() -> hasText("已从照片真实像素提取")), ui);
+            await("返回单张", () -> onUi(() -> hasText("色卡")), ui);
+            clickDialogText("色卡");
+            await("色卡就绪", () -> onUi(() -> ((hasText("复制全部") && hasText("点色票复制 HEX")) || (hasText("复制五色") && hasText("成片五色")))), ui);
             screenshot(context, "printlight");
             clickDialogText("暗房炭黑");
             screenshot(context, "printdark");
             getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
-            await("关闭色票印样", () -> onUi(() -> !hasText("暗房炭黑") && hasText("在相册中打开")), ui);
+            await("关闭色卡", () -> onUi(() -> !hasText("暗房炭黑") && hasText("在相册中打开")), ui);
         }
         boolean returned = onUi(() -> clickContentDesc("回到取景"));
         if (!returned || !waitFor(4000, () -> onUi(() -> !hasText("在相册中打开"))))
@@ -454,7 +700,7 @@ public final class LensSmoke extends Instrumentation {
     }
 
     private void verifyHeaderTargets(CameraScreen ui) {
-        for (View button : new View[]{ui.helpButton, ui.gridButton, ui.mode}) {
+        for (View button : new View[]{ui.filterButton, ui.dngToggle, ui.gridButton, ui.mode}) {
             Rect bounds = new Rect(0, 0, button.getWidth(), button.getHeight());
             ui.offsetDescendantRectToMyCoords(button, bounds);
             if (bounds.width() < ui.dp(48) || bounds.height() < ui.dp(48)
@@ -497,6 +743,7 @@ public final class LensSmoke extends Instrumentation {
         clickDialogText("极速快拍");
         clickDialogText("完成");
         await("快拍开关均不可用", () -> onUi(() -> prefs.getBoolean("sameFrame", false) && !hasText("完成")
+                && "仅 JPG".contentEquals(ui.dngToggle.getText())
                 && !ui.hdrToggle.isEnabled() && !ui.dngToggle.isEnabled()
                 && !ui.hdrToggle.isSelected() && !ui.dngToggle.isSelected()), ui);
         onUi(() -> {
@@ -510,6 +757,7 @@ public final class LensSmoke extends Instrumentation {
         clickDialogText("原彩直出");
         clickDialogText("完成");
         await("恢复原彩开关", () -> onUi(() -> !prefs.getBoolean("sameFrame", true) && !hasText("完成")
+                && (dng ? "RAW 开" : "RAW 关").contentEquals(ui.dngToggle.getText())
                 && ui.dngToggle.isEnabled() && ui.dngToggle.isSelected() == dng
                 && (android.os.Build.VERSION.SDK_INT < 34 || ui.hdrToggle.isEnabled()
                 && ui.hdrToggle.isSelected() == hdr)), ui);
@@ -702,6 +950,9 @@ public final class LensSmoke extends Instrumentation {
             } finally {
                 decoded.recycle();
             }
+        }
+        if (checkDng != PhotoStore.hasPublishedDng(resolver, uri)) {
+            throw new AssertionError("底片开关与实际 RAW 文件不一致 " + name);
         }
         if (checkDng) verifyDng(resolver, uri);
         if (!proof) throw new AssertionError(name + " RAW 预览未出现");

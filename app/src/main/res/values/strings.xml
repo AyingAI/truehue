@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="current_filter">风格，当前%1$s</string>
+    <string name="current_filter">影调，当前%1$s</string>
     <string name="camera_version">版本 %1$s</string>
     <string name="camera_version_unknown">版本未知</string>
 </resources>

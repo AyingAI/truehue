@@ -19,7 +19,6 @@ import android.util.Rational;
 import android.util.Size;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
 
@@ -451,6 +450,16 @@ final class RawRenderer {
             balance = new float[]{1, balance[1] / greenMean, balance[2] / greenMean, 1};
         }
 
+        // A forward matrix alone cannot derive a new sensor white point from
+        // Kelvin. Use the preview adjustment rather than losing a manual choice.
+        if (options.natural && options.manualKelvin >= 2000f && !SensorColorMatrix.isUsable(color1)) {
+            float warmth = SensorColorMatrix.previewWarmth(options.manualKelvin);
+            for (int i = 0; i < 3; i++) {
+                transform[i] *= 1f + warmth;
+                transform[3 + i] *= 1f - options.manualTint * .14f;
+                transform[6 + i] *= 1f - warmth * .90f;
+            }
+        }
         Integer postRaw = shot.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
         float exposure = postRaw != null && postRaw > 0 ? postRaw * 0.01f : 1f;
         Integer ae = shot.get(CaptureResult.CONTROL_AE_STATE);

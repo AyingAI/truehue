@@ -67,6 +67,20 @@ final class LensCatalog {
         return lenses.isEmpty() ? null : lenses.get(0);
     }
 
+    // Choose the longest native focal length that still covers the requested frame.
+    // Never round up to a lens that would crop it. Keep the active lens on ties.
+    static CameraInput.Lens forZoom(List<CameraInput.Lens> lenses, int mainMm, float zoom, String active) {
+        CameraInput.Lens best = null, widest = null;
+        for (CameraInput.Lens lens : lenses) {
+            float base = lens.factor(mainMm);
+            if (widest == null || base < widest.factor(mainMm)) widest = lens;
+            if (base > zoom) continue;
+            if (best == null || base > best.factor(mainMm)
+                    || (base == best.factor(mainMm) && lens.id.equals(active))) best = lens;
+        }
+        return best != null ? best : widest;
+    }
+
     private static float equivalent(CameraCharacteristics info) {
         float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         return equivalent(info, focal == null || focal.length == 0 ? null : focal[0]);
