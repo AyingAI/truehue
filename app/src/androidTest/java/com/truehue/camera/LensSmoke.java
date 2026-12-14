@@ -73,6 +73,7 @@ public final class LensSmoke extends Instrumentation {
         boolean includeDng = Boolean.parseBoolean(args.getString("dng", "true"));
         boolean allDng = Boolean.parseBoolean(args.getString("allDng", "false"));
         boolean pickerOnly = Boolean.parseBoolean(args.getString("pickerOnly", "false"));
+        boolean previewOnly = Boolean.parseBoolean(args.getString("previewOnly", "false"));
         boolean framingOnly = Boolean.parseBoolean(args.getString("framingOnly", "false"));
         boolean paired = Boolean.parseBoolean(args.getString("compare", "false"));
         boolean exposureOnly = Boolean.parseBoolean(args.getString("exposureOnly", "false"));
@@ -102,6 +103,9 @@ public final class LensSmoke extends Instrumentation {
             if (pickerOnly) {
                 verifyPickupTiming(launched, ui);
                 out.putString("result", "Live pickup checks passed. Times end at UI draw, not physical display.");
+            } else if (previewOnly) {
+                verifyMovingPreview(launched, ui);
+                out.putString("result", "Stable RAW preview, simulated pan and recovery passed.");
             } else if (framingOnly) {
                 verifyFraming(launched, ui);
                 out.putString("result", "Stable framing, lens changes, exposure and RAW preference passed.");
@@ -130,6 +134,7 @@ public final class LensSmoke extends Instrumentation {
         } catch (Throwable e) {
             code = Activity.RESULT_CANCELED;
             out.putString("error", e.toString());
+            android.util.Log.e("TrueHue.LensSmoke", "Instrumentation failed", e);
         } finally {
             if (activity != null) runOnMainSync(activity::finish);
             SharedPreferences.Editor edit = prefs.edit();
@@ -147,6 +152,46 @@ public final class LensSmoke extends Instrumentation {
             edit.commit();
             finish(code, out);
         }
+    }
+
+    private void verifyMovingPreview(MainActivity activity, CameraScreen ui) {
+        Supplier<Boolean> proofVisible = () -> onUi(() -> ui.shutter.isEnabled()
+                && ui.rawPreview.getVisibility() == View.VISIBLE && ui.rawPreview.getDrawable() != null);
+        await("静止时原彩预览", proofVisible, ui);
+        var first = onUi(ui.rawPreview::getDrawable);
+        SystemClock.sleep(1600);
+        if (!onUi(() -> first == ui.rawPreview.getDrawable() && !(boolean) field(activity, "proofInFlight"))) {
+            throw new AssertionError("静止时重复生成了原彩预览，请在固定场景中测试");
+        }
+        sendLine("开始模拟转动，检查实时取景与快门");
+        long start = SystemClock.elapsedRealtime();
+        int samples = 0;
+        do {
+            if (!onUi(() -> {
+                activity.onAngularVelocity(0f, .12f, 0f);
+                return ui.rawPreview.getVisibility() != View.VISIBLE && ui.rawPreview.getDrawable() == null
+                        && !(boolean) field(activity, "proofInFlight") && ui.shutter.isEnabled();
+            })) throw new AssertionError("移动时静态预览遮住取景、正在请求 RAW 或快门不可用");
+            samples++;
+            SystemClock.sleep(20);
+        } while (SystemClock.elapsedRealtime() - start < 10000);
+        long still = SystemClock.elapsedRealtime();
+        sendLine("连续转动 " + (still - start) + " ms，检查 " + samples + " 次");
+        if (!onUi(() -> (boolean) field(ui.light, "received"))) throw new AssertionError("未收到实时色卡");
+        await("停稳后恢复原彩预览", proofVisible, ui);
+        sendLine("停稳至原彩预览恢复（含轮询等待） " + (SystemClock.elapsedRealtime() - still) + " ms");
+
+        // Start and invalidate a real request in one UI turn so the callback cannot win the race.
+        if (!onUi(() -> {
+            invoke(activity, "invalidateProof", new Class<?>[0]);
+            invoke(activity, "requestRawPreview", new Class<?>[0]);
+            activity.onAngularVelocity(.2f, 0f, 0f);
+            return (boolean) field(activity, "proofInFlight");
+        })) throw new AssertionError("未发起待取消的原彩预览");
+        await("移动时丢弃未完成的原彩预览", () -> onUi(() -> !(boolean) field(activity, "proofInFlight")), ui);
+        if (proofVisible.get()) throw new AssertionError("过期预览重新遮住了实时取景");
+        await("丢弃旧预览后再次停稳", proofVisible, ui);
+        sendLine("移动时丢弃过期预览，再次停稳后恢复成功");
     }
 
     private Rect finderBounds(CameraScreen ui) {
@@ -274,7 +319,7 @@ public final class LensSmoke extends Instrumentation {
                 && field(activity, "pickup") == null)) throw new AssertionError("退出拾色后取景状态异常");
     }
 
-    private void verifyFraming(MainActivity activity, CameraScreen ui) {
+    private void verifyFraming(MainActivity activity, CameraScreen ui) throws Exception {
         await("取景就绪", () -> onUi(ui.shutter::isEnabled), ui);
         Object renderer = onUi(() -> field(activity, "renderer"));
         Object surface = onUi(() -> field(activity, "surface"));
@@ -325,10 +370,15 @@ public final class LensSmoke extends Instrumentation {
         await("同一画面的三档影调", () -> onUi(() -> ui.filterBar.getChildCount() == 3
                 && field(ui, "toneSamples") != null && hasText("光线太硬") && hasText("日常记录")
                 && hasText("画面偏灰")), ui);
+        screenshot(getTargetContext(), "tone-open");
         for (PhotoFilter style : new PhotoFilter[]{PhotoFilter.SOFT, PhotoFilter.ORIGINAL,
                 PhotoFilter.CONTRAST, PhotoFilter.ORIGINAL}) {
             onUi(() -> ui.filterBar.getChildAt(style.ordinal()).performClick());
             waitForIdleSync();
+            if (!onUi(() -> ui.filterButton.isSelected() && style.label.contentEquals(ui.filterButton.getText())
+                    && ui.filterButton.isActivated() == (style != PhotoFilter.ORIGINAL))) {
+                throw new AssertionError("顶栏影调名称或选中状态没有跟随小样 " + style);
+            }
             if (!onUi(() -> style == field(activity, "filter") && bounds.equals(finderBounds(ui))
                     && session.equals(field(activity, "run")) && selected.equals(field(activity, "selectedLens"))
                     && zoom.equals(field(activity, "currentZoomFactor"))
@@ -340,8 +390,8 @@ public final class LensSmoke extends Instrumentation {
         }
         onUi(ui.filterButton::performClick);
         waitForIdleSync();
-        if (!onUi(() -> bounds.equals(finderBounds(ui)) && field(ui, "toneSamples") == null))
-            throw new AssertionError("收起面板后构图改变或缩略图仍在");
+        if (!onUi(() -> !ui.filterButton.isSelected() && bounds.equals(finderBounds(ui)) && field(ui, "toneSamples") == null))
+            throw new AssertionError("收起面板后影调按钮、构图或缩略图未恢复");
         if (onUi(() -> ui.lensBar.getChildCount()) < 2) return;
         for (int i : new int[]{0, onUi(() -> ui.lensBar.getChildCount()) - 1}) {
             long start = SystemClock.elapsedRealtime();
@@ -700,6 +750,12 @@ public final class LensSmoke extends Instrumentation {
     }
 
     private void verifyHeaderTargets(CameraScreen ui) {
+        TextView tone = ui.filterButton;
+        var icons = tone.getCompoundDrawablesRelative();
+        int available = tone.getWidth() - tone.getCompoundPaddingLeft() - tone.getCompoundPaddingRight();
+        if (icons[0] == null || icons[2] == null || tone.getPaint().measureText(tone.getText().toString()) > available + 1) {
+            throw new AssertionError("影调按钮图标缺失或文字显示不全");
+        }
         for (View button : new View[]{ui.filterButton, ui.dngToggle, ui.gridButton, ui.mode}) {
             Rect bounds = new Rect(0, 0, button.getWidth(), button.getHeight());
             ui.offsetDescendantRectToMyCoords(button, bounds);
@@ -792,7 +848,7 @@ public final class LensSmoke extends Instrumentation {
         cameraField.setAccessible(true);
         FrameRenderer renderer = (FrameRenderer) rendererField.get(activity);
         CameraInput camera = (CameraInput) cameraField.get(activity);
-        renderer.setHighlightMetering(false);
+        renderer.setMetering(false, false);
         for (boolean guard : new boolean[]{true, false}) {
             float actual = Float.NaN;
             for (int attempt = 0; attempt < 5; attempt++) {

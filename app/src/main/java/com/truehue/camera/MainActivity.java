@@ -66,10 +66,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private GLSurfaceView surface;
     private OrientationEventListener orientation;
     private SensorManager sensorManager;
-    private Sensor accelerometer;
+    private Sensor accelerometer, gyroscope;
     private final float[] gravity = new float[3];
     private boolean hasGravity, hasMotionSample;
     private float lastGx, lastGy, lastGz;
+    private static final long PROOF_STILL_MS = 900;
     private long lastMotionMs;
     private ValueAnimator splitRevealAnim;
 
@@ -91,7 +92,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private boolean sameFrame, keepDng, liveRaw, multiFrame, ultraHdr, showGrid, showHistogram;
     private boolean showProInfo, shutterSound, titaniumChassis, guideShown;
     private boolean proofUnavailable, proofInFlight, waitingForProof, dialogOpen;
-    private int proofRevision;
+    private volatile int proofRevision;
     private PhotoFilter filter;
     private TactileEngine tactile;
     private Bitmap latestLatentPreview;
@@ -246,7 +247,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
             showGrid = !showGrid;
             getPreferences(MODE_PRIVATE).edit().putBoolean("showGrid", showGrid).apply();
             ui.setShowGrid(showGrid);
-            updateHorizonSensor();
+            updateMotionSensors();
             showTransientStatus(showGrid ? "九宫格与水平仪已开 · 帮你把画面拍端正" : "九宫格与水平仪已关", 2800);
         });
 
@@ -273,7 +274,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         setupFinderGestures();
 
         sensorManager = getSystemService(SensorManager.class);
-        if (sensorManager != null) accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (sensorManager != null) {
+            accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        }
 
         orientation = new OrientationEventListener(this) {
             @Override public void onOrientationChanged(int angle) {
@@ -356,6 +360,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 ui.viewport.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 ui.overlay.showFocus(nx, ny, false);
                 camera.focusAndMeter(nx, ny, false);
+                onViewfinderMotion();
                 showTransientStatus("已对焦 · 上下滑动可调画面亮度", 2400);
                 return true;
             }
@@ -370,6 +375,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 ui.viewport.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 ui.overlay.showFocus(nx, ny, true);
                 camera.focusAndMeter(nx, ny, true);
+                onViewfinderMotion();
                 showTransientStatus("已锁定对焦与亮度 · 轻点画面即可解锁", 3200);
             }
         });
@@ -484,7 +490,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         super.onResume();
         foreground = true;
         if (orientation.canDetectOrientation()) orientation.enable();
-        updateHorizonSensor();
+        updateMotionSensors();
         loadLastPhoto();
         begin();
     }
@@ -507,29 +513,31 @@ public final class MainActivity extends Activity implements SensorEventListener 
         super.onDestroy();
     }
 
-    private void updateHorizonSensor() {
-        if (sensorManager == null || accelerometer == null) return;
+    private void updateMotionSensors() {
+        if (sensorManager == null) return;
         sensorManager.unregisterListener(this);
         if (foreground) {
             hasGravity = false;
             hasMotionSample = false;
-            int rate = showGrid ? SensorManager.SENSOR_DELAY_UI : SensorManager.SENSOR_DELAY_NORMAL;
-            sensorManager.registerListener(this, accelerometer, rate);
+            boolean track = liveRaw && !sameFrame;
+            int rate = showGrid || track ? SensorManager.SENSOR_DELAY_UI : SensorManager.SENSOR_DELAY_NORMAL;
+            if (accelerometer != null) sensorManager.registerListener(this, accelerometer, rate);
+            if (track && gyroscope != null) {
+                sensorManager.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_GAME);
+            }
         }
     }
 
     @Override public void onSensorChanged(SensorEvent event) {
+        if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            onAngularVelocity(event.values[0], event.values[1], event.values[2]);
+            return;
+        }
         if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
         float gx = event.values[0], gy = event.values[1], gz = event.values[2];
         if (hasMotionSample) {
             float delta = Math.abs(gx - lastGx) + Math.abs(gy - lastGy) + Math.abs(gz - lastGz);
-            if (delta > 0.75f) {
-                lastMotionMs = SystemClock.uptimeMillis();
-                if (liveRaw) {
-                    invalidateProof();
-                    scheduleProof();
-                }
-            }
+            if (delta > 0.30f) onViewfinderMotion();
         }
         lastGx = gx;
         lastGy = gy;
@@ -548,6 +556,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
         ui.setDeviceTilt(Math.max(-1f, Math.min(1f, gravity[0] / 9.81f)),
                 Math.max(-1f, Math.min(1f, gravity[1] / 9.81f)));
+    }
+
+    // A smooth horizontal pan can leave the gravity vector unchanged.
+    void onAngularVelocity(float x, float y, float z) {
+        if (x * x + y * y + z * z > .035f * .035f) onViewfinderMotion();
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -688,6 +701,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 if (session == run && foreground) ui.light.update(swatches);
             }
 
+            @Override public void onSceneMotion() {
+                if (session == run) onViewfinderMotion();
+            }
+
             @Override public void onLoupe(ScenePalette.Point point, int[] patch) {
                 if (session == run && foreground && pickup != null && !isCapturing()) {
                     int color = ui.light.sample(point, patch);
@@ -750,6 +767,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (!keepTransition) ui.coverFinder();
         cancelSplitReveal();
         if (ui.filterCompareBtn.isSelected()) ui.showToneComparison(false);
+        ++proofRevision;
         main.removeCallbacks(nextProof);
         main.removeCallbacks(clearStatus);
         showingTransientStatus = false;
@@ -1088,7 +1106,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private void displayMode() {
         int format = captureFormat();
         updateWhitePreview();
-        renderer.setHighlightMetering(format == ImageFormat.RAW_SENSOR);
+        renderer.setMetering(format == ImageFormat.RAW_SENSOR, liveRaw);
         if (format != ImageFormat.RAW_SENSOR) {
             highlightProtecting = false;
             camera.protectHighlights(false);
@@ -1197,7 +1215,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         body.addView(CameraPanels.section(ui, "拍照辅助"));
         LinearLayout finderCard = CameraPanels.card(ui);
         CheckBox proof = new CheckBox(this);
-        CameraPanels.option(ui, proof, "原彩预览", "静止时预览成片色彩，调明暗和变焦时保持实时取景");
+        CameraPanels.option(ui, proof, "原彩预览", "停稳后预览成片色彩，移动、调明暗或变焦时保持实时取景");
         proof.setChecked(liveRaw);
         if (rawAvailable) {
             finderCard.addView(proof);
@@ -1253,7 +1271,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         body.addView(version, versionLp);
 
         dialogOpen = true;
-        main.removeCallbacks(nextProof);
+        invalidateProof();
         Dialog dialog = CameraPanels.sheet(ui, "拍摄设置", body);
         CameraPanels.sheetActions(ui, body, dialog, "取消", "完成", v -> {
             boolean reopenForBuffers = false;
@@ -1262,6 +1280,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 if (stillFormat != ImageFormat.UNKNOWN) sameFrame = preview.isChecked();
                 multiFrame = mfBox.isChecked();
                 liveRaw = proof.isChecked();
+                updateMotionSensors();
                 showProInfo = proInfoBox.isChecked();
                 showHistogram = histBox.isChecked();
                 shutterSound = soundBox.isChecked();
@@ -1309,8 +1328,21 @@ public final class MainActivity extends Activity implements SensorEventListener 
     }
 
     private void hideProof() {
+        if (renderer != null) renderer.watchRawPreview(false);
         ui.rawPreview.setVisibility(View.GONE);
         ui.rawPreview.setImageDrawable(null);
+    }
+
+    private void onViewfinderMotion() {
+        if (!foreground || !liveRaw || captureFormat() != ImageFormat.RAW_SENSOR) return;
+        lastMotionMs = SystemClock.uptimeMillis();
+        // Don't churn the main queue at sensor frequency. A pending timer rechecks
+        // the quiet time, and any development already running will be discarded.
+        if (proofInFlight) ++proofRevision;
+        if (ui.rawPreview.getVisibility() == View.VISIBLE) {
+            invalidateProof();
+            scheduleProof();
+        }
     }
 
     private void invalidateProof() {
@@ -1328,31 +1360,33 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 && ui.activeTray() == CameraScreen.TRAY_LENS;
     }
 
-    private boolean wantsProof() {
-        return canPreviewRaw() && SystemClock.uptimeMillis() - lastMotionMs >= 400L;
-    }
-
     private void scheduleProof() {
         main.removeCallbacks(nextProof);
-        if (canPreviewRaw() && !proofInFlight) {
-            long sinceMotion = SystemClock.uptimeMillis() - lastMotionMs;
-            long delay = sinceMotion >= 400L ? 240L : (420L - sinceMotion);
-            main.postDelayed(nextProof, delay);
+        if (canPreviewRaw() && !proofInFlight && ui.rawPreview.getVisibility() != View.VISIBLE) {
+            main.postDelayed(nextProof, PROOF_STILL_MS);
         }
     }
 
     private void requestRawPreview() {
-        if (!wantsProof() || proofInFlight) return;
+        if (!canPreviewRaw() || proofInFlight || ui.rawPreview.getVisibility() == View.VISIBLE) return;
+        long remaining = PROOF_STILL_MS - (SystemClock.uptimeMillis() - lastMotionMs);
+        if (remaining > 0) {
+            main.postDelayed(nextProof, remaining);
+            return;
+        }
         proofInFlight = true;
+        renderer.watchRawPreview(true);
         int session = run;
         int revision = proofRevision;
         PhotoFilter selected = filter;
         RawRenderer.Options opt = buildRenderOptions(selected, false);
-        camera.capture(0, new CameraInput.PhotoCallback() {
+        camera.captureRawPreview(new CameraInput.PhotoCallback() {
             @Override public void onImage(Image image, CameraCharacteristics sensor, TotalCaptureResult shot, int angle) {
                 Bitmap result = null;
                 try {
-                    result = RawRenderer.renderPreview(image, sensor, shot, angle, 720, opt);
+                    if (revision == proofRevision) {
+                        result = RawRenderer.renderPreview(image, sensor, shot, angle, 720, opt);
+                    }
                 } catch (RuntimeException | OutOfMemoryError ex) {
                     Log.w("TrueHue", "Cannot develop a RAW preview", ex);
                 }
@@ -1369,18 +1403,18 @@ public final class MainActivity extends Activity implements SensorEventListener 
             return;
         }
         proofInFlight = false;
-        if (revision != proofRevision || !wantsProof()) {
+        if (revision != proofRevision || !canPreviewRaw()) {
             if (result != null) result.recycle();
+            renderer.watchRawPreview(false);
         } else if (result == null) {
             proofUnavailable = true;
             hideProof();
             if (!isCapturing() && !showingTransientStatus) ui.status.setText("实景预览已暂停，可正常拍照");
         } else if (Math.abs(result.getWidth() * (float) ui.viewport.getHeight()
                 / (result.getHeight() * (float) ui.viewport.getWidth()) - 1f) <= 0.02f) {
-            boolean first = ui.rawPreview.getVisibility() != View.VISIBLE;
             ui.rawPreview.setImageBitmap(result);
             ui.rawPreview.setVisibility(View.VISIBLE);
-            if (first) setStatus();
+            setStatus();
         } else {
             result.recycle();
             proofUnavailable = true;
@@ -1389,7 +1423,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (waitingForProof) {
             waitingForProof = false;
             submitShutter(activeCapture);
-        } else {
+        } else if (ui.rawPreview.getVisibility() != View.VISIBLE) {
             scheduleProof();
         }
     }
@@ -1436,7 +1470,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 if (activeViewer != null) activeViewer.onLatentPreview(latent);
             });
         }
-        main.removeCallbacks(nextProof);
+        invalidateProof();
         main.removeCallbacks(clearStatus);
         showingTransientStatus = false;
         refreshControls();
@@ -1774,7 +1808,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
         setTrayOpen(CameraScreen.TRAY_LENS);
         dialogOpen = true;
-        main.removeCallbacks(nextProof);
+        invalidateProof();
         if (renderer != null) renderer.setReviewing(true);
         Bitmap latent = pendingSaves > 0 ? latestLatentPreview : null;
         activeViewer = PhotoViewer.open(this, ui, lastPhoto, pendingSaves > 0, latent, new PhotoViewer.Host() {

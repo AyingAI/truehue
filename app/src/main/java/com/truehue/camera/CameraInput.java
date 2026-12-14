@@ -125,6 +125,14 @@ public final class CameraInput {
     }
 
     public void capture(int deviceRotation, PhotoCallback callback) {
+        capture(deviceRotation, false, callback);
+    }
+
+    void captureRawPreview(PhotoCallback callback) {
+        capture(0, true, callback);
+    }
+
+    private void capture(int deviceRotation, boolean proof, PhotoCallback callback) {
         Run run = current;
         WORKER.post(() -> {
             if (run == null || !run.active() || run.still == null || run.session == null || run.request == null) {
@@ -132,7 +140,8 @@ public final class CameraInput {
                 return;
             }
             int rotation = Math.floorMod(run.orientation() + deviceRotation, 360);
-            run.still.capture(run.session, run.device, run.request.build(), rotation, callback);
+            run.still.capture(run.session, run.device, run.request.build(),
+                    proof ? run.surface : null, rotation, callback);
         });
     }
 

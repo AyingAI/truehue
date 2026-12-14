@@ -134,9 +134,19 @@ final class CameraScreen extends LinearLayout {
         toolsSize.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         header.addView(headerTools, toolsSize);
 
-        filterButton = pill("原彩", 12, INK, 0, 0);
+        filterButton = pill(activeFilter.label, 12, INK, 0, 0);
         filterButton.setMaxLines(1);
-        filterButton.setMinWidth(Math.max(dp(52), (int) Math.ceil(filterButton.getPaint().measureText("原彩 ⌄")) + dp(16)));
+        filterButton.setMinWidth(dp(48));
+        filterButton.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        filterButton.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                R.drawable.ic_tone, 0, R.drawable.ic_tone_disclosure, 0);
+        filterButton.setCompoundDrawablePadding(dp(5));
+        ColorStateList toneInk = new ColorStateList(new int[][]{
+                {android.R.attr.state_selected}, {android.R.attr.state_activated}, {}
+        }, new int[]{ACCENT, ACCENT, INK});
+        filterButton.setTextColor(toneInk);
+        filterButton.setCompoundDrawableTintList(toneInk);
+        filterButton.setStateDescription("已收起");
         quickChips.addView(filterButton, new LayoutParams(-2, dp(48)));
 
         hdrDivider = headerDivider(context);
@@ -661,7 +671,7 @@ final class CameraScreen extends LinearLayout {
     }
 
     private void refreshFilterLabel() {
-        filterButton.setText(activeFilter.label + " ⌄");
+        filterButton.setText(activeFilter.label);
         filterButton.setContentDescription("影调，当前" + activeFilter.label + "，" + captureBadge + "拍摄");
     }
 
@@ -748,7 +758,7 @@ final class CameraScreen extends LinearLayout {
         activeFilter = selected;
         refreshFilterLabel();
         if (filterCompareBtn.isSelected()) showToneComparison(false);
-        filterButton.setTextColor(selected == PhotoFilter.ORIGINAL ? INK : ACCENT);
+        filterButton.setActivated(selected != PhotoFilter.ORIGINAL);
         filterDesc.setText(selected.description);
         filterCompareBtn.setVisibility(selected != PhotoFilter.ORIGINAL ? VISIBLE : INVISIBLE);
         for (int i = 0; i < filterBar.getChildCount(); i++) {
@@ -809,7 +819,7 @@ final class CameraScreen extends LinearLayout {
         gridButton.setAlpha(tray == TRAY_PICK ? .45f : 1f);
         pickupCaption.setText(tray == TRAY_PICK ? "收起" : "拾色");
         filterButton.setSelected(tray == TRAY_FILTER);
-        filterButton.invalidate();
+        filterButton.setStateDescription(tray == TRAY_FILTER ? "已展开" : "已收起");
     }
 
     void scheduleZoomAutoCollapse() {

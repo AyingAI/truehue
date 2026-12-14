@@ -85,7 +85,7 @@ final class StillStream {
     Surface surface() { return reader.getSurface(); }
 
     void capture(CameraCaptureSession session, CameraDevice device, CaptureRequest preview,
-                 int degrees, CameraInput.PhotoCallback callback) {
+                 Surface previewTarget, int degrees, CameraInput.PhotoCallback callback) {
         if (closed) {
             main.post(() -> callback.onFailure("镜头已关闭，拍摄已取消。"));
             return;
@@ -95,13 +95,20 @@ final class StillStream {
             return;
         }
         if (processing) {
-            waitingForReader = () -> capture(session, device, preview, degrees, callback);
+            waitingForReader = () -> capture(session, device, preview, previewTarget, degrees, callback);
             return;
         }
         Shot shot = new Shot(callback, degrees);
         pending = shot;
         try {
             CaptureRequest.Builder still = buildStillRequest(device, preview, false);
+            // A proof should also feed the viewfinder. Changing FPS here can stall
+            // preview for a session reconfiguration and drop an existing AE lock.
+            if (previewTarget != null) still.addTarget(previewTarget);
+            if (format == ImageFormat.RAW_SENSOR && (previewTarget != null
+                    || Boolean.TRUE.equals(still.get(CaptureRequest.CONTROL_AE_LOCK)))) {
+                copy(preview, still, CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+            }
             worker.postDelayed(shot.timeout, 12000);
             session.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
                 @Override public void onCaptureCompleted(CameraCaptureSession s,
@@ -121,6 +128,7 @@ final class StillStream {
                 }
                 @Override public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r,
                                                            Surface target, long frameNumber) {
+                    if (target == previewTarget) return;
                     fail(shot, "相机丢失了本次曝光，请重新拍摄。");
                 }
                 @Override public void onCaptureSequenceAborted(CameraCaptureSession s, int sequenceId) {

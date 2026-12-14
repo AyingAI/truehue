@@ -30,6 +30,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         void onHighlightMeter(boolean protect);
         default void onHistogram(float[] bins, float clipFraction) {}
         default void onSceneLight(int[] swatches) {}
+        default void onSceneMotion() {}
         default void onLoupe(ScenePalette.Point at, int[] patch) {}
         default void onPickupUnavailable() {}
         void onRenderError(String message);
@@ -107,6 +108,10 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
     private boolean useWindowForPicker;
     private volatile boolean reviewing;
     private static final int METER_WIDTH = 32, METER_HEIGHT = 24;
+    private final PreviewMotion motion = new PreviewMotion(METER_WIDTH, METER_HEIGHT);
+    private boolean trackMotion;
+    private volatile boolean watchProof;
+    private long lastMotionFrame;
     private static final Executor PALETTES = Executors.newSingleThreadExecutor(r -> {
         Thread worker = new Thread(r, "TrueHue-Palette");
         worker.setDaemon(true);
@@ -185,13 +190,19 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         });
     }
 
-    public void setHighlightMetering(boolean enabled) {
+    void setMetering(boolean highlights, boolean rawPreview) {
         view.queueEvent(() -> {
-            metering = enabled;
+            metering = highlights;
+            trackMotion = highlights && rawPreview;
+            motion.reset();
             meterFailed = false;
             lastMeterFrame = 0;
             meter.reset();
         });
+    }
+
+    void watchRawPreview(boolean enabled) {
+        watchProof = enabled;
     }
 
     public void setHistogramEnabled(boolean enabled) {
@@ -270,6 +281,8 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         splitPos = 0f;
         previewZoom = 1f;
         lastMeterFrame = 0L;
+        lastMotionFrame = 0L;
+        motion.reset();
         sampleTime = 0L;
         samplesFailed = false;
         int[] texture = new int[1];
@@ -336,7 +349,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
                 }
             }
             if (!reviewing) {
-                updateMeter(epoch);
+                if (newFrame) updateMeter(epoch);
                 if (sampleSink != null) updateToneSamples(epoch);
             }
             int left = (viewWidth - width) / 2, bottom = (viewHeight - height) / 2;
@@ -412,13 +425,21 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         boolean needHistogram = histogramEnabled && !picking;
         boolean needPalette = !picking && !palettePending.get();
         long frame = input.getTimestamp();
-        long interval = 340_000_000L;
-        if (!meterFailed && (needPalette || metering || needHistogram)
-                && (lastMeterFrame == 0 || frame - lastMeterFrame >= interval)) {
-            lastMeterFrame = frame;
+        boolean regular = lastMeterFrame == 0 || frame - lastMeterFrame >= 340_000_000L;
+        // Reuse the ungraded sample. Only poll faster while a RAW proof might
+        // obscure live motion, without speeding up palette or histogram work.
+        boolean track = trackMotion && !picking && sampleSink == null;
+        boolean probe = track && watchProof && frame - lastMotionFrame >= 85_000_000L;
+        if (!meterFailed && (probe || (regular && (needPalette || metering || needHistogram)))) {
+            if (regular) lastMeterFrame = frame;
             try {
                 boolean needMeter = metering || needHistogram;
                 ByteBuffer sample = readMeterPixels(!needMeter);
+                if (track) {
+                    lastMotionFrame = frame;
+                    if (motion.changed(sample)) notifyCurrent(epoch, listener::onSceneMotion);
+                }
+                if (!regular) return;
                 if (needMeter) {
                     boolean protect = meter.update(sample.duplicate());
                     if (metering) {

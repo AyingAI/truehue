@@ -73,6 +73,8 @@ Windows 使用 `gradlew.bat :app:installDebug`。如需构建正式签名与 R8 
 
 右上角的拍摄设置可以调整快拍、暗光多帧降噪、原彩预览、直方图、专业拍摄参数、快门轻音和背景外观。
 
+开启「原彩预览」后，手机和画面停稳约 0.9 秒才开始生成一张 RAW 预览。场景不变时会沿用这张预览。移动手机、画面明显变化或调整构图时会恢复实时取景，五色色卡仍会更新。
+
 ### 怎样确认保存了 RAW
 
 「原彩直出」用 RAW 数据生成 JPG。需要保留后期修图的底片时，点顶部「RAW 关」切到「RAW 开」。快拍或当前镜头无法输出 RAW 时会显示「仅 JPG」，回到支持的模式后会恢复你的选择。
@@ -103,11 +105,12 @@ JPEG 和 DNG 会按标准保存拍摄时间、设备型号、镜头与曝光参�
 ```sh
 classes=$(mktemp -d)
 javac -d "$classes" \
-  app/src/main/java/com/truehue/camera/{BayerPipeline,BurstRawMerger,PhotoFilter,SensorColorMatrix,HighlightMeter,UltraHdrPatcher,ScenePalette,LivePicker}.java \
-  tests/{RawDevelopmentCheck,ColorFidelityCheck,ScenePaletteCheck,LivePickerCheck}.java
+  app/src/main/java/com/truehue/camera/{BayerPipeline,BurstRawMerger,PhotoFilter,SensorColorMatrix,HighlightMeter,UltraHdrPatcher,ScenePalette,LivePicker,PreviewMotion}.java \
+  tests/{RawDevelopmentCheck,ColorFidelityCheck,ScenePaletteCheck,LivePickerCheck,PreviewMotionCheck}.java
 java -cp "$classes" com.truehue.camera.ColorFidelityCheck
 java -cp "$classes" com.truehue.camera.ScenePaletteCheck
 java -cp "$classes" com.truehue.camera.LivePickerCheck
+java -cp "$classes" com.truehue.camera.PreviewMotionCheck
 java -Xmx256m -cp "$classes" com.truehue.camera.RawDevelopmentCheck --full
 ```
 
@@ -145,6 +148,7 @@ adb shell am instrument -w com.truehue.camera.test/com.truehue.camera.LensSmoke
 ```
 
 - 默认检查三枚镜头的 RAW 预览、JPEG 尺寸、EXIF、Display P3 ICC 配置和 Android 14 及以上的 Ultra HDR 增益图，并验证主摄可保存 DNG。
+- 加 `-e previewOnly true` 可在固定手机和静止场景下测试原彩预览。用例给应用注入 10 秒模拟转动信号，检查静态预览及时撤下、移动时快门可用、停稳后预览恢复，全程不保存照片。还需实际手持平移、转动，并让被摄物体移动，确认画面跟随。
 - 加 `-e framingOnly true` 可检查三档小样、切换影调前后的取景框、焦段、底片设置，以及切镜时的曝光补偿、连续点按和取景器复用，此项不会保存照片。加 `-e allDng true` 可单独运行三枚镜头的实拍及 DNG 校验。
 - 在测试类名前加 `-e exposureOnly true` 可检查高光测光、单帧曝光锁和重建相机会话后的曝光补偿。加 `-e settingsOnly true` 可检查设置、回看和影调保存。加 `-e panelsOnly true` 可检查首次启动指南、窄屏顶部按钮和快捷开关。
 - 加 `-e regressionsOnly true` 可检查后台取消拍摄、连续拍摄的回调顺序、相册分页和删除范围，以及显影失败时的 DNG 恢复。测试会创建并清理自己的临时样本。
