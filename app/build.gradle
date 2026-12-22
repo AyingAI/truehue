@@ -12,13 +12,17 @@ android {
     namespace 'com.truehue.camera'
     compileSdk 35
     buildToolsVersion '35.0.0'
+    ndkVersion '28.2.13676358'
+    externalNativeBuild {
+        ndkBuild { path file('src/main/cpp/Android.mk') }
+    }
 
     defaultConfig {
         applicationId 'com.truehue.camera'
         minSdk 31
         targetSdk 35
-        versionCode 16
-        versionName '0.9.1'
+        versionCode 19
+        versionName '0.9.4'
         testInstrumentationRunner 'com.truehue.camera.LensSmoke'
     }
 

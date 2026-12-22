@@ -9,18 +9,24 @@ enum PhotoFilter {
     final String id, label, use, description, exif;
     final float shadows, highlights;
 
-    private static final int[] ENCODE = new int[8193];
+    // Preserve 16-bit linear precision into the sRGB transfer curve, especially
+    // for the weakest channel of a dark or saturated colour.
+    static final byte[] ENCODE = new byte[65537];
     private static final float[] DECODE = new float[256];
     static {
-        for (int i = 0; i < ENCODE.length; i++) {
-            double v = (double) i / (ENCODE.length - 1);
-            double encoded = v <= .0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - .055;
-            ENCODE[i] = (int) Math.round(255 * encoded);
-        }
+        // Compute only the boundaries between adjacent 8-bit codes at startup.
+        int start = 0;
         for (int i = 0; i < DECODE.length; i++) {
-            double v = i / 255.0;
-            DECODE[i] = (float) (v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4));
+            DECODE[i] = (float) linear(i / 255.0);
+            int end = i == 255 ? ENCODE.length
+                    : (int) Math.ceil(linear((i + .5) / 255.0) * (ENCODE.length - 1));
+            java.util.Arrays.fill(ENCODE, start, end, (byte) i);
+            start = end;
         }
+    }
+
+    private static double linear(double v) {
+        return v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4);
     }
 
     PhotoFilter(String id, String label, String use, String description, String exif,
@@ -102,6 +108,6 @@ enum PhotoFilter {
 
     private static int gamma(float x) {
         int i = Math.round(x * (ENCODE.length - 1));
-        return ENCODE[Math.max(0, Math.min(ENCODE.length - 1, i))];
+        return ENCODE[Math.max(0, Math.min(ENCODE.length - 1, i))] & 255;
     }
 }

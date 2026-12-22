@@ -440,6 +440,16 @@ final class PhotoStore {
         return ScenePalette.Point.unpack(picks(context).getLong(uri.toString(), -1));
     }
 
+    // A series reference belongs to the photographer. Never substitute it
+    // for a measured pixel, the live picker record or any JPEG/DNG data.
+    static void rememberReference(Context context, Uri uri, int color) {
+        picks(context).edit().putInt("reference:" + uri, color).apply();
+    }
+
+    static int reference(Context context, Uri uri) {
+        return picks(context).getInt("reference:" + uri, 0);
+    }
+
     static DeleteResult deletePhoto(Context context, Uri uri) {
         ContentResolver resolver = context.getContentResolver();
         String path = MediaStore.Images.Media.RELATIVE_PATH;
@@ -462,7 +472,7 @@ final class PhotoStore {
             return DeleteResult.FAILED;
         }
 
-        picks(context).edit().remove(uri.toString()).apply();
+        picks(context).edit().remove(uri.toString()).remove("reference:" + uri).apply();
         if (displayName == null || !displayName.toLowerCase(Locale.ROOT).endsWith(".jpg")) {
             return DeleteResult.DELETED;
         }

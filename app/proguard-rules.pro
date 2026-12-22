@@ -1,4 +1,5 @@
 -keep class com.truehue.camera.MainActivity { *; }
+-keep class com.truehue.camera.RawKernels { *; }
 -keep class com.truehue.camera.PrintShareProvider { *; }
 -keepclassmembers enum com.truehue.camera.* {
     public static **[] values();

@@ -52,12 +52,15 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity implements SensorEventListener {
     private static final int CAMERA_PERMISSION = 1;
     private static final ExecutorService FILES = Executors.newSingleThreadExecutor();
+    private static final ExecutorService NEGATIVES = Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "TrueHue-DNG"));
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private CameraScreen ui;
@@ -79,6 +82,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private PhotoViewer activeViewer;
     private int run, deviceRotation;
     private ScenePalette.Point pickup;
+    private ColorSeries series;
+    private boolean guideOffered;
     private int stillFormat, stillWidth, stillHeight, previewWidth, previewHeight;
     private int currentLensMm;
     private int mainLensMm = 23;
@@ -103,20 +108,43 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private CameraInput.Telemetry latestTelemetry;
     private boolean foreground, ready, switchingLens;
     private int pendingSaves, transitionToken;
+    private long pendingRawBytes, largestRawFrame;
+    private long lensSwitchStart;
     private Capture activeCapture, lastCapture;
+
+    // One explicit shooting session. Outstanding saves keep their own series
+    // even if a different reference is selected before development completes.
+    private static final class ColorSeries {
+        final int color;
+        int saved;
+        boolean matched;
+
+        ColorSeries(int color) { this.color = color; }
+    }
 
     private static final class Capture {
         final long stamp = System.currentTimeMillis();
-        final int session, format, lensMm, rotation;
+        final long startMs = SystemClock.elapsedRealtime();
+        long feedbackMs, smallPreviewMs = -1, readyAgainMs = -1, publishedMs = -1;
+        final int session, format, lensMm, rotation, frames;
+        final long frameBytes;
+        long heldBytes, firstSensorNs;
+        int copiedFrames, mergedFrames;
         final ScenePalette.Point picked;
         final int previewColor;
+        final ColorSeries series;
         final PhotoFilter filter;
         final boolean saveDng;
         boolean finished;
 
         Capture(int session, int format, int lensMm, PhotoFilter filter, boolean keepDng,
-                int rotation, ScenePalette.Point pickup, int previewColor) {
+                int rotation, ScenePalette.Point pickup, int previewColor, ColorSeries series,
+                int frames, long frameBytes) {
+            this.frames = frames;
+            this.frameBytes = frameBytes;
+            this.heldBytes = frameBytes * frames;
             this.previewColor = previewColor;
+            this.series = series;
             this.rotation = rotation;
             picked = pickup == null ? null : pickup.rotated(rotation);
             this.session = session;
@@ -151,6 +179,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         shutterSound = prefs.getBoolean("shutterSound", true);
         titaniumChassis = prefs.getBoolean("titaniumChassis", true);
         guideShown = prefs.getBoolean("guideShown", false);
+        guideOffered = prefs.getBoolean("guideOffered", false);
         filter = PhotoFilter.fromId(prefs.getString("photoFilter", null));
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -170,6 +199,28 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
         ui.shutter.setOnClickListener(v -> pressShutter());
         ui.gallery.setOnClickListener(v -> review());
+        if (!guideShown) {
+            ui.pickReadout.onFirstReading(() -> {
+                guideShown = true;
+                getPreferences(MODE_PRIVATE).edit().putBoolean("guideShown", true).apply();
+            });
+        }
+        ui.shootColor.setOnClickListener(v -> {
+            if (!ready || isCapturing() || dialogOpen || pickup == null) return;
+            int color = ui.pickReadout.drawnColorFor(pickup);
+            if (color == 0) {
+                showTransientStatus("请等色号显示后再试", 1800);
+                return;
+            }
+            setTrayOpen(CameraScreen.TRAY_LENS);
+            startColorSeries(color);
+        });
+        ui.endSeries.setOnClickListener(v -> {
+            series = null;
+            if (renderer != null) renderer.setColorReference(0);
+            ui.setSeries(0, 0, false);
+            if (ready && !isCapturing()) showTransientStatus("已结束同色连拍", 1600);
+        });
         ui.pickupButton.setOnClickListener(v -> {
             if (!ready || isCapturing() || dialogOpen || renderer == null) return;
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
@@ -235,13 +286,6 @@ public final class MainActivity extends Activity implements SensorEventListener 
             getPreferences(MODE_PRIVATE).edit().putBoolean("ultraHdr", ultraHdr).apply();
             updateQuickToggles();
             showTransientStatus(ultraHdr ? "亮彩已开 · 阳光和灯光更通透" : "亮彩已关 · 标准亮度出图", 3000);
-        });
-        ui.dngToggle.setOnClickListener(v -> {
-            if (!ready || isCapturing() || dialogOpen || captureFormat() != ImageFormat.RAW_SENSOR) return;
-            keepDng = !keepDng;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("keepDng", keepDng).apply();
-            updateQuickToggles();
-            showTransientStatus(keepDng ? "保存 JPG 和 RAW 底片（DNG）" : "仅保存 JPG", 3000);
         });
         ui.gridButton.setOnClickListener(v -> {
             showGrid = !showGrid;
@@ -324,6 +368,15 @@ public final class MainActivity extends Activity implements SensorEventListener 
             ui.light.loupe.waitForPoint();
             ui.pickReadout.waitForPoint();
         }
+    }
+
+    private void startColorSeries(int color) {
+        if (color == 0 || isDestroyed() || isFinishing()) return;
+        if (series == null || series.color != color) series = new ColorSeries(color);
+        series.matched = false;
+        if (renderer != null) renderer.setColorReference(color);
+        ui.setSeries(color, series.saved, false);
+        showTransientStatus("参照 " + ScenePalette.hex(color) + " · 照片保留现场原色", 4200);
     }
 
     private void setupFinderGestures() {
@@ -596,7 +649,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         ui.status.setText(switchingTo == null ? "正在打开相机" : "切换至" + switchingTo);
         ui.showMessage(switchingTo == null ? "正在打开后置相机…" : "", "", null);
 
-        camera = new CameraInput(this, new CameraInput.Listener() {
+        CameraInput.Listener callbacks = new CameraInput.Listener() {
             @Override public void onLenses(List<CameraInput.Lens> lenses, String selected) {
                 if (session != run) return;
                 availableLenses = lenses;
@@ -649,6 +702,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
             @Override public void onTelemetry(CameraInput.Telemetry t) {
                 if (session != run) return;
                 latestTelemetry = t;
+                if (ready && pendingSaves > 0 && !isCapturing()
+                        && ui.shutter.isEnabled() != canQueue(nextFrameCount())) {
+                    refreshControls();
+                    setStatus();
+                }
                 if (manualKelvin >= 2000f && captureFormat() == ImageFormat.RAW_SENSOR) updateWhitePreview();
                 if (pickup == null && activeViewer == null) ui.updateTelemetry(t, highlightProtecting, userEvBias);
             }
@@ -656,7 +714,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
             @Override public void onCameraError(String message) {
                 if (session == run) showError(message);
             }
-        });
+        };
+        CameraInput outgoing = camera;
+        camera = new CameraInput(this, callbacks);
 
         FrameRenderer.Listener frames = new FrameRenderer.Listener() {
             @Override public void onInputReady(SurfaceTexture input) {
@@ -666,6 +726,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                     actionFailed(activeCapture, "快拍已取消，请重试");
                 }
                 renderer.setFilter(filter);
+                renderer.setColorReference(series == null ? 0 : series.color);
                 updateWhitePreview();
                 renderer.setHistogramEnabled(showHistogram);
                 refreshControls();
@@ -697,8 +758,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 }
             }
 
-            @Override public void onSceneLight(int[] swatches) {
-                if (session == run && foreground) ui.light.update(swatches);
+            @Override public void onSceneLight(int[] swatches, int reference, int match) {
+                if (session != run || !foreground || pickup != null) return;
+                ui.light.update(swatches);
+                if (series != null && series.color == reference) {
+                    series.matched = match != 0;
+                    ui.setSeries(reference, series.saved, series.matched);
+                }
             }
 
             @Override public void onSceneMotion() {
@@ -724,8 +790,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
             }
         };
 
-        if (renderer != null) {
-            renderer.replaceInput(frames);
+        if (outgoing != null) {
+            // Xiaomi 17 can abort in the camera provider when a logical
+            // device is reconfigured for a different physical RAW sensor.
+            // Keep the GL view, but always open a fresh camera connection.
+            outgoing.close(() -> {
+                if (session == run) renderer.replaceInput(frames);
+            });
         } else {
             surface = new GLSurfaceView(this);
             surface.setEGLContextClientVersion(2);
@@ -753,7 +824,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     private void stopPreview(boolean keepTransition) {
         ++run;
-        ++transitionToken;
+        if (series != null) {
+            series.matched = false;
+            ui.setSeries(series.color, series.saved, false);
+        }
+        if (!keepTransition) ++transitionToken;
         ready = false;
         main.removeCallbacks(settleZoom);
         if (switchingLens && !keepTransition) currentZoomFactor = currentLensBaseFactor;
@@ -774,7 +849,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         hideProof();
         proofUnavailable = proofInFlight = waitingForProof = false;
         if (!keepTransition || pickup != null) setTrayOpen(CameraScreen.TRAY_LENS);
-        if (camera != null) camera.close();
+        if (camera != null && !keepTransition) {
+            camera.close();
+            camera = null;
+        }
         if (surface != null && !keepTransition) {
             renderer.release();
             surface.onPause();
@@ -782,7 +860,6 @@ public final class MainActivity extends Activity implements SensorEventListener 
             renderer = null;
             surface = null;
         }
-        camera = null;
         stillFormat = ImageFormat.UNKNOWN;
         ui.dimensions.setText("");
         ui.telemetry.setText("");
@@ -798,9 +875,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     private void refreshControls() {
         ui.controls(ready, isCapturing(), switchingLens);
-        if (ready && !isCapturing() && pendingSaves >= 2) {
+        if (ready && !isCapturing() && !canQueue(nextFrameCount())) {
             ui.shutter.setEnabled(false);
             ui.shutter.setAlpha(0.55f);
+        }
+        if (lastCapture != null && lastCapture.session == run && lastCapture.readyAgainMs < 0
+                && ui.shutter.isEnabled()) {
+            lastCapture.readyAgainMs = SystemClock.elapsedRealtime() - lastCapture.startMs;
         }
         updateQuickToggles();
     }
@@ -809,7 +890,6 @@ public final class MainActivity extends Activity implements SensorEventListener 
         boolean raw = captureFormat() == ImageFormat.RAW_SENSOR;
         boolean controlsEnabled = ready && !isCapturing();
         ui.updateQuickToggle(ui.hdrToggle, canUseUltraHdr(raw), ultraHdr, controlsEnabled);
-        ui.updateRawToggle(ready, raw, keepDng, controlsEnabled);
     }
 
     private static boolean canUseUltraHdr(boolean raw) {
@@ -827,11 +907,20 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private void setStatus() {
         if (showingTransientStatus) return;
         if (pendingSaves > 0 && !isCapturing()) {
-            ui.status.setText(pendingSaves > 1 ? "暗房显影 " + pendingSaves + " 张…" : "暗房显影中…");
+            ui.status.setText(getString(ready && ui.shutter.isEnabled()
+                    ? R.string.developing_ready : R.string.developing_full, pendingSaves));
+        } else if (pickup != null && !guideShown) {
+            ui.status.setText("点选颜色再拍照，色卡会标出这一点");
         } else if (ready && keepDng && captureFormat() != ImageFormat.RAW_SENSOR) {
-            ui.status.setText(sameFrame ? "快拍仅存 JPG · RAW 已暂停" : "此镜头当前仅存 JPG · RAW 已暂停");
+            ui.status.setText(sameFrame ? "快拍仅保存 JPG" : "当前镜头仅保存 JPG");
         } else if (!showProInfo && ui.rawPreview.getVisibility() == View.VISIBLE) {
             ui.status.setText("成片预览中");
+        } else if (ready && !guideShown && !guideOffered && series == null && !dialogOpen
+                && ui.activeTray() == CameraScreen.TRAY_LENS) {
+            guideOffered = true;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("guideOffered", true).apply();
+            showTransientStatus("按快门拍照 · 点「拾色」记下颜色", 6000);
+            return;
         } else {
             ui.status.setText("");
         }
@@ -888,27 +977,30 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     private void finishPreviewStart() {
         queuedLens = null;
-        if (switchingLens) applyZoomToStream();
+        Runnable onRevealed = null;
+        if (switchingLens) {
+            ++transitionToken;
+            applyZoomToStream();
+            long start = lensSwitchStart;
+            String lens = selectedLens;
+            Log.i("TrueHue", "lens=" + lens + " firstFrameMs=" + (SystemClock.elapsedRealtime() - start));
+            onRevealed = () -> Log.i("TrueHue", "lens=" + lens + " revealedMs="
+                    + (SystemClock.elapsedRealtime() - start));
+        }
         switchingLens = false;
         ready = true;
         ui.showMessage("", "", null);
-        ui.revealFinder();
+        ui.revealFinder(onRevealed);
         updateZoomUi(false);
         setStatus();
         refreshControls();
         scheduleProof();
-        if (!guideShown) {
-            guideShown = true;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("guideShown", true).apply();
-            if (ui.status.length() == 0) showTransientStatus("点色扇拾色，轻点色号复制", 2600);
-        }
     }
 
     private void openQueuedLens() {
         CameraInput.Lens destination = queuedLens;
         if (destination.id.equals(selectedLens)) {
-            // The user returned to the live lens before the copy completed.
-            ++transitionToken;
+            // The user returned to the lens which just started.
             finishPreviewStart();
             return;
         }
@@ -921,26 +1013,32 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private void switchLensSmooth(CameraInput.Lens targetLens, float targetZoom) {
         main.removeCallbacks(settleZoom);
         float anchorZoom = currentZoomFactor;
+        lensSwitchStart = SystemClock.elapsedRealtime();
         currentZoomFactor = targetZoom;
         queuedLens = targetLens;
         updateZoomUi(ui.activeTray() != CameraScreen.TRAY_ZOOM);
         if (switchingLens) {
-            // Coalesce rapid taps until PixelCopy or the in-progress session returns.
+            // Coalesce rapid taps until the in-progress session returns.
             ui.scaleTransitionSnapshot(targetZoom, true);
             return;
         }
 
         int token = ++transitionToken;
+        long started = lensSwitchStart;
         switchingLens = true;
         ready = false;
         invalidateProof();
         ui.overlay.clearReticle();
         refreshControls();
 
+        // PixelCopy is decoration only. Never serialize opening the new lens
+        // behind the GPU, and discard any copy arriving after the first frame.
         Bitmap snap = transitionBuffer();
         if (snap != null) {
             try {
                 PixelCopy.request(surface, snap, result -> {
+                    Log.i("TrueHue", "lens=" + targetLens.id + " snapshotMs="
+                            + (SystemClock.elapsedRealtime() - started) + " copyResult=" + result);
                     if (token != transitionToken || !foreground) {
                         snap.recycle();
                         return;
@@ -952,28 +1050,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
                         snap.recycle();
                         ui.coverFinder();
                     }
-                    openQueuedLens();
                 }, main);
-                // Never let a stalled copy hold the shutter indefinitely.
-                main.postDelayed(() -> {
-                    if (token == transitionToken && foreground) {
-                        ui.coverFinder();
-                        openQueuedLens();
-                    }
-                }, 250);
-                return;
             } catch (IllegalArgumentException | IllegalStateException e) {
                 snap.recycle();
+                ui.coverFinder();
             }
-        }
-        ui.coverFinder();
+        } else ui.coverFinder();
         openQueuedLens();
     }
 
     private Bitmap transitionBuffer() {
         if (surface == null || surface.getWidth() < 2 || surface.getHeight() < 2
                 || !surface.getHolder().getSurface().isValid()) return null;
-        float scale = Math.min(1f, 1080f / Math.max(surface.getWidth(), surface.getHeight()));
+        float scale = Math.min(1f, 720f / Math.max(surface.getWidth(), surface.getHeight()));
         try {
             return Bitmap.createBitmap(Math.max(2, Math.round(surface.getWidth() * scale)),
                     Math.max(2, Math.round(surface.getHeight() * scale)), Bitmap.Config.ARGB_8888);
@@ -1122,7 +1211,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
 
-        TextView intro = ui.label("不用懂专业参数，默认设置直接按快门就能拍出自然真实的好照片。", 13, CameraScreen.MUTED);
+        TextView intro = ui.label("本色相机，留住让你按下快门的真实颜色。", 13, CameraScreen.MUTED);
         intro.setLineSpacing(ui.dp(2), 1f);
         intro.setPadding(ui.dp(4), 0, ui.dp(4), ui.dp(6));
         body.addView(intro);
@@ -1136,19 +1225,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 "点画面想拍清楚的地方；手指在画面上下滑可调亮暗；长按可锁定对焦与亮度。"));
         CameraPanels.divider(ui, quickCard);
         quickCard.addView(CameraPanels.guideItem(ui, "3. 轻点色扇，拾起一种颜色",
-                "在取景画面中滑动，轻点色号即可复制。拍完到相册点色条，点任一色票复制，也可以一次复制全部五色。"));
+                "点「拾色」，滑到喜欢的颜色，点色号复制。直接按快门，回看色卡会标出这个位置的成片颜色。"));
         body.addView(quickCard);
 
         body.addView(CameraPanels.section(ui, "顶部和底部按钮是什么意思？"));
         LinearLayout buttonsCard = CameraPanels.card(ui);
+        buttonsCard.addView(CameraPanels.guideItem(ui, "怎么拍一组同色照片？",
+                "拾色后点「拍同色」，或在相册色卡点「拍同色」再选色票。左上角保留参照色，取景中发现相近色会提示「近色」。每按一次快门拍一张，点「结束」退出。参照色不会改变照片的颜色、曝光或对焦。"));
+        CameraPanels.divider(ui, buttonsCard);
         buttonsCard.addView(CameraPanels.guideItem(ui, "怎么选明暗？",
                 "平时用「原彩」。光线太硬，选「柔光」提亮阴影。画面偏灰，选「光影」拉开明暗。点左上角看同一画面的三种效果，按住可与原彩对比。"));
         CameraPanels.divider(ui, buttonsCard);
         buttonsCard.addView(CameraPanels.guideItem(ui, "亮彩（原 ProXDR）",
                 "让阳光、灯光和天空在手机屏幕上更有通透立体感，日常推荐开启。"));
-        CameraPanels.divider(ui, buttonsCard);
-        buttonsCard.addView(CameraPanels.guideItem(ui, "RAW 底片（DNG）",
-                "「RAW 开」会在 JPG 之外保存一份完整底片，保留调节明暗前的数据。快拍或当前镜头不支持时显示「仅 JPG」，恢复支持后沿用你的选择。"));
         CameraPanels.divider(ui, buttonsCard);
         buttonsCard.addView(CameraPanels.guideItem(ui, "亮度 / 色调",
                 "左侧太阳调亮度，右侧圆盘调冷暖。日常用自动，想固定色温时选灯光、日光或阴天，再滑动微调。"));
@@ -1164,6 +1253,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
         CameraPanels.divider(ui, faqCard);
         faqCard.addView(CameraPanels.guideItem(ui, "原彩直出是什么？",
                 "相机从 RAW 显影生成照片，自动白平衡会保留一部分环境光的冷暖。三档明暗共用这套显影。"));
+        CameraPanels.divider(ui, faqCard);
+        faqCard.addView(CameraPanels.guideItem(ui, "为什么拍一张会有两个文件？",
+                "在拍摄设置里勾选「同时保存 RAW 底片（DNG）」后，每张 JPG 会多一份供后期调色的 DNG。取消勾选后，原彩直出仍用 RAW 生成 JPG。"));
         CameraPanels.divider(ui, faqCard);
         faqCard.addView(CameraPanels.guideItem(ui, "自动防过曝是什么？",
                 "遇到强光或天空时，相机会自动压低一点亮度，避免亮部惨白没有细节。"));
@@ -1189,7 +1281,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         sensor.setId(View.generateViewId());
         sensor.setEnabled(stillFormat != ImageFormat.UNKNOWN);
         if (rawAvailable) {
-            CameraPanels.option(ui, sensor, "原彩直出", "从 RAW 显影，保留更多色彩和细节");
+            CameraPanels.option(ui, sensor, "原彩直出", "用 RAW 生成 JPG，保留更多色彩和细节");
         } else if (stillFormat == ImageFormat.JPEG) {
             CameraPanels.option(ui, sensor, "高清直出", "保存相机的高分辨率照片");
         } else {
@@ -1198,7 +1290,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         modes.addView(sensor);
         RadioButton preview = new RadioButton(this);
         preview.setId(View.generateViewId());
-        CameraPanels.option(ui, preview, "极速快拍", "直接保存取景画面，仅 JPG，暂停 RAW 和亮彩");
+        CameraPanels.option(ui, preview, "极速快拍", "直接将取景画面保存为 JPG，不支持亮彩");
         modes.addView(preview);
         modeCard.addView(modes);
         body.addView(modeCard);
@@ -1211,6 +1303,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
             CameraPanels.divider(ui, modeCard);
             modeCard.addView(mfBox);
         }
+
+        CheckBox dngBox = new CheckBox(this);
+        dngBox.setChecked(keepDng);
+        CameraPanels.divider(ui, modeCard);
+        modeCard.addView(dngBox);
 
         body.addView(CameraPanels.section(ui, "拍照辅助"));
         LinearLayout finderCard = CameraPanels.card(ui);
@@ -1250,6 +1347,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
             boolean canDevelop = sensor.isChecked() && rawAvailable;
             mfBox.setEnabled(canDevelop);
             proof.setEnabled(canDevelop);
+            dngBox.setEnabled(canDevelop);
+            String dngHint = !rawAvailable ? "当前镜头仅保存 JPG。切回支持原彩直出的镜头后沿用此设置。"
+                    : !canDevelop ? "极速快拍仅保存 JPG。切回原彩直出后沿用此设置。"
+                    : "开启后，除 JPG 外再保存一份 DNG，方便后期调色。关闭后仍用 RAW 显影，只保存 JPG。";
+            CameraPanels.option(ui, dngBox, "同时保存 RAW 底片（DNG）", dngHint);
         };
         options.run();
         modes.setOnCheckedChangeListener((group, id) -> options.run());
@@ -1272,13 +1374,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
         dialogOpen = true;
         invalidateProof();
-        Dialog dialog = CameraPanels.sheet(ui, "拍摄设置", body);
-        CameraPanels.sheetActions(ui, body, dialog, "取消", "完成", v -> {
+        Dialog dialog = CameraPanels.settingsSheet(ui, body, sheet -> {
             boolean reopenForBuffers = false;
             if (ready) {
                 boolean prevMultiFrame = multiFrame;
                 if (stillFormat != ImageFormat.UNKNOWN) sameFrame = preview.isChecked();
                 multiFrame = mfBox.isChecked();
+                keepDng = dngBox.isChecked();
                 liveRaw = proof.isChecked();
                 updateMotionSensors();
                 showProInfo = proInfoBox.isChecked();
@@ -1289,6 +1391,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 getPreferences(MODE_PRIVATE).edit()
                         .putBoolean("sameFrame", sameFrame)
                         .putBoolean("multiFrame", multiFrame)
+                        .putBoolean("keepDng", keepDng)
                         .putBoolean("liveRaw", liveRaw)
                         .putBoolean("showProInfo", showProInfo)
                         .putBoolean("showHistogram", showHistogram)
@@ -1306,7 +1409,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 setStatus();
                 refreshControls();
             }
-            dialog.dismiss();
+            sheet.dismiss();
             if (reopenForBuffers && foreground) begin();
         });
         dialog.setOnDismissListener(d -> {
@@ -1439,9 +1542,48 @@ public final class MainActivity extends Activity implements SensorEventListener 
         return opt;
     }
 
+    private int effectiveLensMm() {
+        return currentDigitalZoom > 1.01f
+                ? Math.max(1, Math.round(currentLensMm * currentDigitalZoom)) : currentLensMm;
+    }
+
+    private int nextFrameCount() {
+        if (captureFormat() != ImageFormat.RAW_SENSOR || !multiFrame || compareBaseline
+                || camera == null || !camera.supportsBurst()) return 1;
+        int iso = camera.latestIso();
+        long expNs = camera.latestExposureNs();
+        boolean burst = effectiveLensMm() >= 45
+                ? iso >= 800 || expNs >= 33_333_333L
+                : iso >= 1000 || expNs >= 40_000_000L;
+        return burst ? (iso >= 1600 ? 4 : 3) : 1;
+    }
+
+    private long rawFrameBytes() {
+        return captureFormat() == ImageFormat.RAW_SENSOR ? 2L * stillWidth * stillHeight : 0;
+    }
+
+    private boolean canQueue(int frames) {
+        if (pendingSaves == 0) return true;
+        long bytes = rawFrameBytes();
+        if (bytes == 0) return pendingSaves < 2;
+        // Reserve three float planes, strip scratch, and 64 MiB for DNG/UI.
+        // Admission always charges full 16-bit frames. Only a successful lossless
+        // copy on EXTRACT can reduce that charge. Never assume a sensor bit depth.
+        long work = 8 * Math.max(bytes, largestRawFrame) + (64L << 20);
+        return pendingSaves < 4 && pendingRawBytes + frames * bytes + work <= Runtime.getRuntime().maxMemory();
+    }
+
     private void pressShutter() {
-        if (!ready || isCapturing() || pendingSaves >= 2 || dialogOpen) return;
+        if (!ready || isCapturing() || dialogOpen) return;
+        int frames = nextFrameCount();
+        if (!canQueue(frames)) {
+            refreshControls();
+            setStatus();
+            return;
+        }
         main.removeCallbacks(settleZoom);
+        Capture capture = new Capture(run, captureFormat(), effectiveLensMm(), filter, keepDng, deviceRotation,
+                pickup, ui.pickReadout.drawnColorFor(pickup), series, frames, rawFrameBytes());
         if (tactile != null) {
             tactile.shutterRelease(ui.shutter);
             tactile.playLeafShutter(shutterSound);
@@ -1449,14 +1591,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
             ui.shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         }
         ui.shutterFeedback();
-        int effectiveMm = currentDigitalZoom > 1.01f
-                ? Math.max(1, Math.round(currentLensMm * currentDigitalZoom)) : currentLensMm;
-        Capture capture = new Capture(run, captureFormat(), effectiveMm, filter, keepDng, deviceRotation,
-                pickup, ui.pickReadout.drawnColorFor(pickup));
+        capture.feedbackMs = SystemClock.elapsedRealtime() - capture.startMs;
         activeCapture = lastCapture = capture;
         latestLatentPreview = null;
         ui.clearDarkroomPreview();
         pendingSaves++;
+        pendingRawBytes += capture.heldBytes;
+        largestRawFrame = Math.max(largestRawFrame, capture.frameBytes);
         ui.setGalleryProcessing(true);
         if (renderer != null) {
             renderer.captureLatentPreview(capture.rotation, filter, latent -> {
@@ -1466,6 +1607,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                     return;
                 }
                 latestLatentPreview = latent;
+                capture.smallPreviewMs = SystemClock.elapsedRealtime() - capture.startMs;
                 ui.startDarkroomDevelop(latent);
                 if (activeViewer != null) activeViewer.onLatentPreview(latent);
             });
@@ -1500,67 +1642,94 @@ public final class MainActivity extends Activity implements SensorEventListener 
         RawRenderer.Options opt = buildRenderOptions(selected, true);
         float jpegCrop = Math.max(1f, opt.digitalZoom / camera.maxZoomRatio());
 
-        if (capture.format == ImageFormat.RAW_SENSOR && multiFrame && !compare
-                && camera != null && camera.supportsBurst()) {
-            int iso = camera.latestIso();
-            long expNs = camera.latestExposureNs();
-            boolean needBurst = (lensMm >= 45)
-                    ? (iso >= 800 || expNs >= 33_333_333L)
-                    : (iso >= 1000 || expNs >= 40_000_000L);
-            if (needBurst) {
-                int burstCount = iso >= 1600 ? 4 : 3;
-                final boolean[] dngSaved = {false};
-                final boolean[] dngFailed = {false};
-                camera.captureBurst(capture.rotation, burstCount, saveNegative, new StillStream.BurstCallback() {
-                    @Override public void onProgress(int framesReceived, int totalFrames) {
-                        if (activeCapture == capture) ui.status.setText("暗光合成中 " + framesReceived + "/" + totalFrames);
-                    }
+        if (capture.frames > 1) {
+            boolean queued = pendingSaves > 1;
+            camera.captureBurst(capture.rotation, capture.frames, saveNegative, new StillStream.BurstCallback() {
+                private CompletableFuture<Boolean> negative = CompletableFuture.completedFuture(false);
 
-                    @Override public void onFirstFrameForDng(Image image, CameraCharacteristics info,
-                                                             TotalCaptureResult result, int degrees) {
+                @Override public boolean compactWhileQueued() { return queued; }
+
+                @Override public void onProgress(int framesReceived, int totalFrames) {
+                    if (activeCapture == capture)
+                        ui.status.setText(getString(R.string.burst_progress, framesReceived, totalFrames));
+                }
+
+                @Override public void onFirstFrameForDng(Image image, CameraCharacteristics info,
+                                                         TotalCaptureResult result, int degrees) {
+                    // The DNG is the original first sensor frame, never the merged mosaic.
+                    try {
+                        RawRenderer.RawSnapshot snap = RawRenderer.extractSnapshot(image, info, result, degrees);
+                        negative = CompletableFuture.supplyAsync(() -> savePackedDng(snap, stamp), NEGATIVES);
+                    } catch (RuntimeException | OutOfMemoryError e) {
+                        Log.w("TrueHue", "Falling back to direct first-frame DNG", e);
                         try {
                             PhotoStore.saveDng(getApplicationContext(), image, info, result, stamp, degrees);
-                            dngSaved[0] = true;
-                        } catch (IOException | RuntimeException e) {
-                            Log.e("TrueHue", "Optional DNG could not be saved", e);
-                            dngFailed[0] = true;
+                            negative = CompletableFuture.completedFuture(true);
+                        } catch (IOException | RuntimeException | OutOfMemoryError failure) {
+                            Log.e("TrueHue", "Optional DNG could not be saved", failure);
                         }
                     }
+                }
 
-                    @Override public void onBurstReady(BurstRawMerger.Result merged, int[] channel,
-                                                       int width, int height, CameraCharacteristics info,
-                                                       TotalCaptureResult refResult, int degrees,
-                                                       float fallbackGuardEv) {
-                        opt.fallbackMeteredBiasEv = fallbackGuardEv;
-                        main.post(() -> handOffCapture(capture, "正在优化画质…"));
+                @Override public void onBurstCaptured(int copied, long firstSensorNs, long storedBytes) {
+                    if (capture.finished) return;
+                    capture.copiedFrames = copied;
+                    capture.firstSensorNs = firstSensorNs;
+                    // Even one surviving frame needs room for its full merged mosaic.
+                    long charge = Math.max(capture.frameBytes, storedBytes);
+                    pendingRawBytes += charge - capture.heldBytes;
+                    capture.heldBytes = charge;
+                    Log.i("TrueHue", "shot=" + stamp + " copied=" + copied + " storedBytes=" + storedBytes
+                            + " pendingRawBytes=" + pendingRawBytes + " native=" + RawKernels.AVAILABLE);
+                    handOffCapture(capture, null);
+                }
+
+                @Override public void onBurstReady(BurstRawMerger.Result merged, int[] channel,
+                                                   int width, int height, CameraCharacteristics info,
+                                                   TotalCaptureResult refResult, int degrees,
+                                                   float fallbackGuardEv) {
+                    opt.fallbackMeteredBiasEv = fallbackGuardEv;
+                    int used = merged.frameCount;
+                    main.post(() -> {
+                        if (capture.finished) return;
+                        capture.mergedFrames = used;
+                        pendingRawBytes -= capture.heldBytes - capture.frameBytes;
+                        capture.heldBytes = capture.frameBytes;
+                        if (ready && !isCapturing()) {
+                            refreshControls();
+                            setStatus();
+                        }
+                    });
+                    long started = SystemClock.elapsedRealtime();
+                    try {
+                        Bitmap developed = RawRenderer.renderMerged(merged, channel, width, height,
+                                info, refResult, degrees, opt);
+                        Uri saved;
+                        boolean hasDng;
                         try {
-                            Bitmap developed = RawRenderer.renderMerged(merged, channel, width, height,
-                                    info, refResult, degrees, opt);
-                            Uri saved;
-                            try {
-                                saved = PhotoStore.save(getApplicationContext(), developed, stamp, refResult,
-                                        RawRenderer.meteredBias(info, refResult), true, false, selected, lensMm);
-                            } finally {
-                                developed.recycle();
-                            }
-                            String msg = dngSaved[0] ? "JPG + RAW 已保存"
-                                    : dngFailed[0] ? "JPG 已保存，RAW 写入失败" : "JPG 已保存";
-                            if (opt.ultraHdr) {
-                                msg += " · 亮彩";
-                            }
-                            photoSaved(saved, msg, capture);
-                        } catch (IOException | RuntimeException | OutOfMemoryError e) {
-                            Log.e("TrueHue", "Cannot save burst capture", e);
-                            main.post(() -> actionFailed(capture, "照片保存失败，请检查可用空间后重试"));
+                            Log.i("TrueHue", "shot=" + stamp + " frames=" + used + "/" + capture.frames
+                                    + " effectiveFrames=" + merged.effectiveFrames + " mergeReadyMs="
+                                    + (started - capture.startMs) + " developMs=" + (SystemClock.elapsedRealtime() - started));
+                            hasDng = negative.join();
+                            saved = PhotoStore.save(getApplicationContext(), developed, stamp, refResult,
+                                    RawRenderer.meteredBias(info, refResult), true, false, selected, lensMm);
+                        } finally {
+                            developed.recycle();
                         }
+                        String msg = hasDng ? "JPG + RAW 已保存"
+                                : saveNegative ? "JPG 已保存，RAW 写入失败" : "JPG 已保存";
+                        photoSaved(saved, opt.ultraHdr ? msg + " · 亮彩" : msg, capture);
+                    } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                        Log.e("TrueHue", "Cannot save burst capture", e);
+                        main.post(() -> actionFailed(capture, "照片保存失败，请检查可用空间后重试"));
                     }
+                }
 
-                    @Override public void onFailure(String message) {
-                        actionFailed(capture, message);
-                    }
-                });
-                return;
-            }
+                @Override public void onFailure(String message) {
+                    actionFailed(capture, message);
+                }
+            });
+            return;
         }
 
         camera.capture(capture.rotation, new CameraInput.PhotoCallback() {
@@ -1589,15 +1758,6 @@ public final class MainActivity extends Activity implements SensorEventListener 
                                       int angle, RawRenderer.Options opt, boolean compare,
                                       boolean saveNegative, Capture capture) throws IOException {
         long stamp = capture.stamp;
-        boolean dngSaved = false;
-        if (saveNegative) {
-            try {
-                PhotoStore.saveDng(getApplicationContext(), image, sensor, shot, stamp, angle);
-                dngSaved = true;
-            } catch (IOException | RuntimeException e) {
-                Log.w("TrueHue", "DNG image write failed, retrying with packed RAW pixels", e);
-            }
-        }
         boolean baselineSaved = false;
         boolean baselineFailed = false;
         if (compare) {
@@ -1620,44 +1780,46 @@ public final class MainActivity extends Activity implements SensorEventListener 
             snap = RawRenderer.extractSnapshot(image, sensor, shot, angle);
         } catch (RuntimeException | OutOfMemoryError e) {
             Log.e("TrueHue", "Saving DNG after RAW snapshot extraction failed", e);
-            if (!dngSaved) PhotoStore.saveDng(getApplicationContext(), image, sensor, shot, stamp, angle);
+            PhotoStore.saveDng(getApplicationContext(), image, sensor, shot, stamp, angle);
             main.post(() -> actionFailed(capture, "原彩显影失败，已保存原始底片"));
             return;
         }
-        main.post(() -> handOffCapture(capture, null));
-        final boolean finalDngSaved = dngSaved;
+        long extracted = SystemClock.elapsedRealtime();
+        long sensorNs = image.getTimestamp();
+        main.post(() -> {
+            capture.firstSensorNs = sensorNs;
+            capture.copiedFrames = 1;
+            handOffCapture(capture, null);
+        });
+        // Both consumers read the same immutable, unpadded full sensor frame.
+        // Return the ImageReader slot without waiting for storage or development.
+        CompletableFuture<Boolean> negative = saveNegative
+                ? CompletableFuture.supplyAsync(() -> {
+                    long writing = SystemClock.elapsedRealtime();
+                    boolean saved = savePackedDng(snap, stamp);
+                    Log.i("TrueHue", "shot=" + stamp + " dngWriteMs=" + (SystemClock.elapsedRealtime() - writing)
+                            + " saved=" + saved);
+                    return saved;
+                }, NEGATIVES)
+                : CompletableFuture.completedFuture(false);
         final boolean finalBaselineSaved = baselineSaved;
         final boolean finalBaselineFailed = baselineFailed;
         StillStream.DEVELOPMENT.execute(() -> {
-            boolean hasDng = finalDngSaved;
-            if (saveNegative && !hasDng) {
-                try {
-                    PhotoStore.saveDng(getApplicationContext(), snap, stamp);
-                    hasDng = true;
-                } catch (IOException | RuntimeException | OutOfMemoryError e) {
-                    Log.e("TrueHue", "Packed DNG retry failed", e);
-                }
-            }
             Bitmap developed;
+            long started = SystemClock.elapsedRealtime();
             try {
                 developed = RawRenderer.renderSnapshot(snap, opt);
+                Log.i("TrueHue", "shot=" + stamp + " snapshotReadyMs=" + (extracted - capture.startMs)
+                        + " queueMs=" + (started - extracted) + " developMs=" + (SystemClock.elapsedRealtime() - started));
             } catch (RuntimeException | OutOfMemoryError e) {
                 Log.e("TrueHue", "Cannot develop RAW snapshot", e);
-                String message = "原彩显影失败，已保存原始底片";
-                if (!hasDng && saveNegative) {
-                    message = "原彩显影失败，底片也未能保存";
-                } else if (!hasDng) {
-                    try {
-                        PhotoStore.saveDng(getApplicationContext(), snap, stamp);
-                    } catch (IOException | RuntimeException | OutOfMemoryError recoveryError) {
-                        Log.e("TrueHue", "Cannot save recovery DNG", recoveryError);
-                        message = "原彩显影失败，底片也未能保存";
-                    }
-                }
-                String result = message;
+                boolean recovered = negative.join() || savePackedDng(snap, stamp);
+                String result = recovered ? "原彩显影失败，已保存原始底片" : "原彩显影失败，底片也未能保存";
                 main.post(() -> actionFailed(capture, result));
                 return;
             }
+            // Keep a pair coherent for review, EXIF checks and deletion.
+            boolean hasDng = negative.join() || (saveNegative && savePackedDng(snap, stamp));
             try {
                 Uri saved = PhotoStore.save(getApplicationContext(), developed, stamp, shot,
                         RawRenderer.meteredBias(sensor, shot), opt.natural, false, opt.filter, capture.lensMm);
@@ -1668,11 +1830,23 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 photoSaved(saved, message, capture);
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 Log.e("TrueHue", "Cannot save developed RAW photo", e);
-                main.post(() -> actionFailed(capture, "照片保存失败，请检查可用空间后重试"));
+                boolean recovered = hasDng || (!saveNegative && savePackedDng(snap, stamp));
+                main.post(() -> actionFailed(capture, recovered ? "JPG 保存失败，已保留原始底片"
+                        : "照片保存失败，请检查可用空间后重试"));
             } finally {
                 developed.recycle();
             }
         });
+    }
+
+    private boolean savePackedDng(RawRenderer.RawSnapshot snapshot, long stamp) {
+        try {
+            PhotoStore.saveDng(getApplicationContext(), snapshot, stamp);
+            return true;
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            Log.e("TrueHue", "Cannot save packed DNG", e);
+            return false;
+        }
     }
 
     private void savePreviewFrame(Bitmap image, Capture capture) {
@@ -1694,7 +1868,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (activeCapture != capture) return;
         activeCapture = null;
         refreshControls();
-        if (message == null) setStatus();
+        if (message == null || !ui.shutter.isEnabled()) setStatus();
         else {
             ui.status.setText(message);
             ui.refreshMetaVisibility();
@@ -1709,16 +1883,28 @@ public final class MainActivity extends Activity implements SensorEventListener 
             waitingForProof = false;
         }
         pendingSaves--;
-        if (pendingSaves == 0) latestLatentPreview = null;
+        pendingRawBytes -= capture.heldBytes;
+        if (pendingSaves == 0) {
+            largestRawFrame = 0;
+            latestLatentPreview = null;
+        }
         ui.setGalleryProcessing(pendingSaves > 0);
         return true;
     }
 
     private void photoSaved(Uri saved, String message, Capture capture) {
+        long publishedMs = SystemClock.elapsedRealtime() - capture.startMs;
         main.post(() -> {
             boolean currentSession = capture.session == run;
             if (!finishCapture(capture)) return;
+            capture.publishedMs = publishedMs;
             if (capture.picked != null) PhotoStore.rememberPick(this, saved, capture.picked, capture.previewColor);
+            if (capture.series != null) {
+                ColorSeries group = capture.series;
+                PhotoStore.rememberReference(this, saved, group.color);
+                group.saved++;
+                if (series == group && !isDestroyed()) ui.setSeries(group.color, group.saved, group.matched);
+            }
             if (capture.stamp >= getPreferences(MODE_PRIVATE).getLong("lastTime", 0)) {
                 getPreferences(MODE_PRIVATE).edit().putString("last", saved.toString())
                         .putLong("lastTime", capture.stamp).apply();
@@ -1733,6 +1919,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
             }
             if (activeViewer != null) activeViewer.onPhotoSaved(saved, capture.stamp, pendingSaves > 0);
             refreshControls();
+            Log.i("TrueHue", "shot=" + capture.stamp + " dng=" + capture.saveDng
+                    + " feedbackDispatchMs=" + capture.feedbackMs + " smallPreviewMs=" + capture.smallPreviewMs
+                    + " copiedFrames=" + capture.copiedFrames + " firstSensorNs=" + capture.firstSensorNs
+                    + " readyAgainMs=" + capture.readyAgainMs + " publishedMs=" + publishedMs);
             scheduleProof();
             if (currentSession && lastCapture == capture) {
                 showTransientStatus(capture.picked == null ? message : "已拾色 · " + message, 1800);
@@ -1812,6 +2002,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (renderer != null) renderer.setReviewing(true);
         Bitmap latent = pendingSaves > 0 ? latestLatentPreview : null;
         activeViewer = PhotoViewer.open(this, ui, lastPhoto, pendingSaves > 0, latent, new PhotoViewer.Host() {
+            @Override public void onShootColor(int color) {
+                startColorSeries(color);
+            }
+
             @Override public void onShare(Uri uri) {
                 sharePhoto(uri);
             }

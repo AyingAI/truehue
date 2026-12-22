@@ -30,6 +30,7 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.ViewGroup;
 import android.view.inspector.WindowInspector;
+import android.widget.CheckBox;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.GridView;
@@ -57,7 +58,10 @@ import java.util.function.Supplier;
 
 /** Connected-device check. Takes one photo per native rear lens and one companion DNG. */
 public final class LensSmoke extends Instrumentation {
+    private static final String DNG_OPTION = "同时保存 RAW 底片（DNG）";
     private Bundle args;
+    private long peakJavaBytes, peakNativeBytes;
+    private boolean samplingSeries;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -66,6 +70,19 @@ public final class LensSmoke extends Instrumentation {
     }
 
     @Override public void onStart() {
+        if (Boolean.parseBoolean(args.getString("kernelsOnly", "false"))) {
+            Bundle report = new Bundle();
+            int result = Activity.RESULT_OK;
+            try {
+                report.putString("result", RawKernelsCheck.verify());
+            } catch (Throwable error) {
+                result = Activity.RESULT_CANCELED;
+                report.putString("error", error.toString());
+                android.util.Log.e("TrueHue.LensSmoke", "Native comparison failed", error);
+            }
+            finish(result, report);
+            return;
+        }
         Context target = getTargetContext();
         SharedPreferences prefs = target.getSharedPreferences("MainActivity", Context.MODE_PRIVATE);
         Map<String, ?> before = new HashMap<>(prefs.getAll());
@@ -79,13 +96,19 @@ public final class LensSmoke extends Instrumentation {
         boolean exposureOnly = Boolean.parseBoolean(args.getString("exposureOnly", "false"));
         boolean panelsOnly = Boolean.parseBoolean(args.getString("panelsOnly", "false"));
         boolean regressionsOnly = Boolean.parseBoolean(args.getString("regressionsOnly", "false"));
+        boolean seriesOnly = Boolean.parseBoolean(args.getString("seriesOnly", "false"));
+        boolean tele = seriesOnly && Boolean.parseBoolean(args.getString("tele", "false"));
+        boolean burst = Boolean.parseBoolean(args.getString("multi", Boolean.toString(tele)));
+        boolean proof = Boolean.parseBoolean(args.getString("liveRaw", "false"));
         Bundle out = new Bundle();
         int code = Activity.RESULT_OK;
         MainActivity activity = null;
         try {
-            prefs.edit().putBoolean("sameFrame", false).putBoolean("liveRaw", !exposureOnly && !panelsOnly && !regressionsOnly && !pickerOnly)
-                    .putBoolean("multiFrame", !regressionsOnly).putBoolean("ultraHdr", android.os.Build.VERSION.SDK_INT >= 34)
+            prefs.edit().putBoolean("sameFrame", false).putBoolean("liveRaw", !exposureOnly && !panelsOnly
+                            && !regressionsOnly && !pickerOnly && (!seriesOnly || proof))
+                    .putBoolean("multiFrame", !regressionsOnly && (!seriesOnly || burst)).putBoolean("ultraHdr", android.os.Build.VERSION.SDK_INT >= 34)
                     .putBoolean("keepDng", includeDng && !regressionsOnly).putBoolean("guideShown", !panelsOnly)
+                    .putBoolean("guideOffered", !panelsOnly)
                     .putString("photoFilter", PhotoFilter.ORIGINAL.id).commit();
             Intent open = new Intent(target, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ActivityMonitor monitor = addMonitor(MainActivity.class.getName(), null, false);
@@ -100,7 +123,18 @@ public final class LensSmoke extends Instrumentation {
                 comparison.setBoolean(launched, true);
             }
             CameraScreen ui = onUi(() -> (CameraScreen) ((ViewGroup) launched.findViewById(android.R.id.content)).getChildAt(0));
-            if (pickerOnly) {
+            if (seriesOnly) {
+                samplingSeries = true;
+                try {
+                    verifyColorSeries(launched, ui, prefs, includeDng, tele);
+                } finally {
+                    samplingSeries = false;
+                    sendLine("轮询采样峰值 · Java 堆 " + (peakJavaBytes >> 20) + "/"
+                            + (Runtime.getRuntime().maxMemory() >> 20) + " MiB · Native 已分配 "
+                            + (peakNativeBytes >> 20) + " MiB");
+                }
+                out.putString("result", "Colour reference, consecutive captures, photo card and repeat shooting passed.");
+            } else if (pickerOnly) {
                 verifyPickupTiming(launched, ui);
                 out.putString("result", "Live pickup checks passed. Times end at UI draw, not physical display.");
             } else if (previewOnly) {
@@ -127,7 +161,7 @@ public final class LensSmoke extends Instrumentation {
             } else {
                 for (int i = 0; i < choices.length; i++) {
                     checkLens(target, prefs, ui, choices[i], includeDng && (allDng || paired || i == 0), paired);
-                    if (includeDng && !allDng && !paired && i == 0 && choices.length > 1) toggleDng(ui);
+                    if (includeDng && !allDng && !paired && i == 0 && choices.length > 1) toggleDng(prefs, ui);
                 }
                 out.putString("result", "All requested lenses passed.");
             }
@@ -136,9 +170,12 @@ public final class LensSmoke extends Instrumentation {
             out.putString("error", e.toString());
             android.util.Log.e("TrueHue.LensSmoke", "Instrumentation failed", e);
         } finally {
-            if (activity != null) runOnMainSync(activity::finish);
+            if (activity != null && !finishCamera(activity)) {
+                code = Activity.RESULT_CANCELED;
+                out.putString("teardownError", "相机关闭或页面退出超时");
+            }
             SharedPreferences.Editor edit = prefs.edit();
-            for (String k : new String[]{"sameFrame", "liveRaw", "multiFrame", "ultraHdr", "keepDng", "guideShown", "showProInfo", "showHistogram"}) {
+            for (String k : new String[]{"sameFrame", "liveRaw", "multiFrame", "ultraHdr", "keepDng", "guideShown", "guideOffered", "showProInfo", "showHistogram"}) {
                 if (before.containsKey(k)) edit.putBoolean(k, (Boolean) before.get(k));
                 else edit.remove(k);
             }
@@ -152,6 +189,164 @@ public final class LensSmoke extends Instrumentation {
             edit.commit();
             finish(code, out);
         }
+    }
+
+    // Instrumentation.finish terminates the host process. Keep the preview surface alive
+    // through Camera2.close, then give the Activity time to run onPause/onDestroy.
+    private boolean finishCamera(MainActivity activity) {
+        CountDownLatch released = new CountDownLatch(1);
+        runOnMainSync(() -> {
+            CameraInput camera = (CameraInput) field(activity, "camera");
+            if (camera == null) released.countDown();
+            else camera.close(released::countDown);
+        });
+        boolean closed = false;
+        try {
+            closed = released.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            runOnMainSync(activity::finish);
+        }
+        boolean destroyed = waitFor(5000, () -> onUi(activity::isDestroyed));
+        android.util.Log.i("TrueHue.LensSmoke", "cameraReleased=" + closed + " activityDestroyed=" + destroyed);
+        return closed && destroyed;
+    }
+
+    private void verifyColorSeries(MainActivity activity, CameraScreen ui, SharedPreferences prefs,
+                                   boolean dng, boolean tele) throws Exception {
+        int count = Integer.parseInt(args.getString("shots", "2"));
+        if (count < 2 || count > 5) throw new IllegalArgumentException("连拍测试支持 2 到 5 张");
+        boolean requireBurst = Boolean.parseBoolean(args.getString("requireBurst", "false"));
+        String name = tele ? "长焦" : "主摄";
+        selectLens(ui, name);
+        await("原彩直出", () -> onUi(() -> ui.shutter.isEnabled()
+                && Integer.valueOf(ImageFormat.RAW_SENSOR).equals(field(activity, "stillFormat"))), ui);
+        Object framing = onUi(() -> finderBounds(ui));
+        onUi(ui.pickupButton::performClick);
+        await("参照色", () -> onUi(() -> ui.pickReadout.isEnabled()
+                && field(ui.pickReadout, "drawnCode") != null), ui);
+        int target = onUi(() -> {
+            int drawn = (int) field(ui.pickReadout, "drawnColor");
+            ui.shootColor.performClick();
+            return drawn;
+        });
+        if (target == 0 || !onUi(() -> ui.endSeries.isShown() && !ui.pickReadout.isShown()
+                && framing.equals(finderBounds(ui)) && Integer.valueOf(target).equals(field(ui, "reference"))
+                && field(activity, "pickup") == null && field(activity, "filter") == PhotoFilter.ORIGINAL)) {
+            throw new AssertionError("参照色、影调或构图异常");
+        }
+        // Immediately after a lens switch, the first preview can precede the new
+        // sensor's exposure metadata. Wait only before starting the timed series.
+        if (requireBurst) {
+            await("暗光多帧就绪，请在暗处放稳手机", () -> onUi(() -> ui.shutter.isEnabled()
+                    && (int) invoke(activity, "nextFrameCount", new Class<?>[0]) >= 3), ui);
+        }
+        Object[] shots = new Object[count];
+        for (int i = 0; i < shots.length; i++) {
+            await("快门可再次响应", () -> onUi(ui.shutter::isEnabled), ui);
+            shots[i] = onUi(() -> {
+                ui.shutter.performClick();
+                return field(activity, "lastCapture");
+            });
+            if (shots[i] == null || (i > 0 && shots[i] == shots[i - 1]))
+                throw new AssertionError("第 " + (i + 1) + " 次快门未接收");
+            sendLine(name + " 第 " + (i + 1) + " 次快门距首次 "
+                    + ((long) field(shots[i], "startMs") - (long) field(shots[0], "startMs")) + " ms");
+        }
+        // Open review while the last shot is still developing. Do not send
+        // anything. The share action must never target the preceding frame.
+        onUi(ui.gallery::performClick);
+        if (!waitFor(45000, () -> onUi(() -> {
+            boolean pending = (int) field(activity, "pendingSaves") > 0;
+            Object viewer = field(activity, "activeViewer");
+            if (pending && viewer != null && ((View) field(viewer, "shareButton")).isEnabled())
+                throw new AssertionError("显影期间误开放上一张分享");
+            return !pending && ui.shutter.isEnabled() && Integer.valueOf(count).equals(field(ui, "seriesCount"));
+        }))) {
+            throw new AssertionError("连拍未按快门次数生成同色照片");
+        }
+        await("最新成片可分享", () -> onUi(() -> {
+            Object viewer = field(activity, "activeViewer");
+            return viewer != null && ((View) field(viewer, "shareButton")).isEnabled()
+                    && prefs.getString("last", "").equals(String.valueOf(field(viewer, "displayedUri")));
+        }), ui);
+        sendLine("末张快门至回看分享按钮可用（含轮询） "
+                + (SystemClock.elapsedRealtime() - (long) field(shots[count - 1], "startMs")) + " ms");
+        long lastStart = (long) field(shots[count - 1], "startMs");
+        sendLine("首张按下到末张发布 "
+                + (lastStart - (long) field(shots[0], "startMs") + (long) field(shots[count - 1], "publishedMs"))
+                + " ms · 原生计算 " + RawKernels.AVAILABLE);
+        ContentResolver resolver = activity.getContentResolver();
+        Uri newest = null;
+        long lastSensor = -1;
+        if ((long) onUi(() -> field(activity, "pendingRawBytes")) != 0L)
+            throw new AssertionError("显影完成后未释放 RAW 排队额度");
+        for (Object shot : shots) {
+            long sensor = (long) field(shot, "firstSensorNs");
+            int planned = (int) field(shot, "frames");
+            int copied = (int) field(shot, "copiedFrames");
+            int fused = (int) field(shot, "mergedFrames");
+            if (sensor <= 0 || sensor <= lastSensor || copied != planned)
+                throw new AssertionError("传感器时间戳或 RAW 帧数异常 " + sensor + " " + copied + "/" + planned);
+            if (requireBurst && (planned < 3 || fused < 2))
+                throw new AssertionError("本次未覆盖暗光多帧合成，请在暗处放稳手机后重试");
+            sendLine("首帧传感器间隔 " + (lastSensor < 0 ? "首张" : (sensor - lastSensor) / 1_000_000 + " ms")
+                    + " · RAW " + copied + "/" + planned + " · " + (planned == 1 ? "单帧" : "参与合成 " + fused));
+            lastSensor = sensor;
+            long stamp = (long) field(shot, "stamp");
+            String filename = new SimpleDateFormat("'TH_'yyyyMMdd_HHmmss_SSS'.jpg'", Locale.ROOT)
+                    .format(new Date(stamp));
+            Uri images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            try (Cursor cursor = resolver.query(images, new String[]{"_id"},
+                    "relative_path = ? AND _display_name = ? AND is_pending = 0",
+                    new String[]{"DCIM/TrueHue/", filename}, null)) {
+                if (cursor == null || !cursor.moveToFirst()) throw new AssertionError("未找到 " + filename);
+                newest = ContentUris.withAppendedId(images, cursor.getLong(0));
+            }
+            if (PhotoStore.reference(activity, newest) != target || PhotoStore.pickedPoint(activity, newest) != null)
+                throw new AssertionError("参考色混入了成片实测色号");
+            verifyOutput(resolver, newest, name, dng, false, -1);
+            if ((long) field(shot, "readyAgainMs") < 0 || (long) field(shot, "publishedMs") < 0)
+                throw new AssertionError("拍摄计时缺失");
+            sendLine("DNG=" + dng + " · 反馈请求 " + field(shot, "feedbackMs") + " ms · 回看小图 "
+                    + field(shot, "smallPreviewMs") + " ms · 可再拍 " + field(shot, "readyAgainMs")
+                    + " ms · 成片发布 " + field(shot, "publishedMs") + " ms");
+        }
+        if (count >= 3 && (int) field(shots[0], "frames") == 1
+                && (int) field(shots[1], "frames") == 1 && Runtime.getRuntime().maxMemory() >= (512L << 20)
+                && (long) field(shots[2], "startMs") - (long) field(shots[0], "startMs")
+                    >= (long) field(shots[0], "publishedMs"))
+            throw new AssertionError("第三张仍在等待首张保存");
+        if (!newest.toString().equals(prefs.getString("last", ""))) throw new AssertionError("相册顺序错误");
+        await("回看页一键再拍", () -> onUi(() -> clickContentDesc("沿用参照色 " + ScenePalette.hex(target))), ui);
+        await("沿用原组与张数", () -> onUi(() -> field(activity, "activeViewer") == null
+                && ui.endSeries.isShown() && Integer.valueOf(count).equals(field(ui, "seriesCount"))
+                && Integer.valueOf(target).equals(field(ui, "reference"))), ui);
+        onUi(ui.endSeries::performClick);
+        if (onUi(() -> ui.endSeries.isShown() || field(activity, "series") != null))
+            throw new AssertionError("未退出同色连拍");
+        onUi(ui.gallery::performClick);
+        await("可分享成片", () -> onUi(() -> dialogText("色卡") != null && dialogText("色卡").isEnabled()), ui);
+        clickDialogText("色卡");
+        await("显示同色参照", () -> onUi(() -> hasText("继续拍同色") && hasText("点色票复制 HEX")), ui);
+        await("继续拍同色", () -> onUi(() -> clickContentDesc("继续拍同色 " + ScenePalette.hex(target))), ui);
+        await("按原参照色再拍", () -> onUi(() -> field(activity, "activeViewer") == null
+                && ui.endSeries.isShown() && Integer.valueOf(target).equals(field(ui, "reference"))), ui);
+        onUi(ui.gallery::performClick);
+        clickDialogText("色卡");
+        clickDialogText("拍同色");
+        int[] swatch = new int[1];
+        await("从成片另选颜色", () -> onUi(() -> {
+            View tile = findContentDesc("以此色连拍");
+            if (!(tile instanceof TextView label)) return false;
+            swatch[0] = android.graphics.Color.parseColor(label.getText().toString());
+            return tile.performClick();
+        }), ui);
+        await("回到取景", () -> onUi(() -> field(activity, "activeViewer") == null && ui.endSeries.isShown()
+                && Integer.valueOf(swatch[0]).equals(field(ui, "reference"))
+                && framing.equals(finderBounds(ui)) && ui.shutter.isEnabled()), ui);
+        onUi(ui.endSeries::performClick);
     }
 
     private void verifyMovingPreview(MainActivity activity, CameraScreen ui) {
@@ -392,16 +587,32 @@ public final class LensSmoke extends Instrumentation {
         waitForIdleSync();
         if (!onUi(() -> !ui.filterButton.isSelected() && bounds.equals(finderBounds(ui)) && field(ui, "toneSamples") == null))
             throw new AssertionError("收起面板后影调按钮、构图或缩略图未恢复");
-        if (onUi(() -> ui.lensBar.getChildCount()) < 2) return;
-        for (int i : new int[]{0, onUi(() -> ui.lensBar.getChildCount()) - 1}) {
+        int lensCount = onUi(() -> ui.lensBar.getChildCount());
+        if (lensCount < 2) return;
+        // From the default middle lens, exercise every directed transition
+        // between the three sensors, including two switches back to main.
+        int[] path = lensCount == 3 ? new int[]{0, 2, 1, 2, 0, 1} : new int[]{0, lensCount - 1};
+        for (int i : path) {
+            Object from = onUi(() -> field(activity, "selectedLens"));
+            Object to = onUi(() -> ui.lensBar.getChildAt(i).getTag());
+            if (to.equals(from)) continue;
+            Object oldRun = onUi(() -> field(field(activity, "camera"), "current"));
+            Object oldDevice = onUi(() -> field(oldRun, "device"));
             long start = SystemClock.elapsedRealtime();
             onUi(() -> ui.lensBar.getChildAt(i).performClick());
             await("新镜头首帧", () -> onUi(() -> ui.shutter.isEnabled()
-                    && ui.lensBar.getChildAt(i).getTag().equals(field(activity, "selectedLens"))), ui);
+                    && to.equals(field(activity, "selectedLens"))), ui);
+            if (!onUi(() -> {
+                Object active = field(field(activity, "camera"), "current");
+                Object device = field(active, "device");
+                return oldDevice != null && device != null && oldDevice != device
+                        && field(oldRun, "device") == null && field(oldRun, "session") == null;
+            })) throw new AssertionError("切镜未释放旧设备或复用了相机连接 " + from + " → " + to);
             if (!onUi(() -> renderer == field(activity, "renderer") && surface == field(activity, "surface")
                     && Float.valueOf(0.7f).equals(field(activity, "userEvBias"))
                     && raw.equals(field(activity, "keepDng")))) throw new AssertionError("切镜重建取景器或重置设置");
-            sendLine("切镜至首帧（含轮询等待） " + (SystemClock.elapsedRealtime() - start) + " ms");
+            sendLine("切镜 " + from + " → " + to + " 至首帧（含轮询等待） "
+                    + (SystemClock.elapsedRealtime() - start) + " ms");
         }
         onUi(() -> {
             ui.lensBar.getChildAt(0).performClick();
@@ -437,6 +648,7 @@ public final class LensSmoke extends Instrumentation {
             sendLine("分页与相册操作");
             Uri first = PhotoStore.listPhotos(activity, 1).get(0).uri;
             viewer = onUi(() -> PhotoViewer.open(activity, ui, first, true, new PhotoViewer.Host() {
+                @Override public void onShootColor(int color) { throw new AssertionError("意外进入同色连拍"); }
                 @Override public void onShare(Uri uri) { throw new AssertionError("加载期间触发了分享"); }
                 @Override public void onOpenInGallery(Uri uri) { throw new AssertionError("加载期间打开了系统相册"); }
                 @Override public void onLibraryChanged(Uri uri, long takenAt) {}
@@ -452,6 +664,11 @@ public final class LensSmoke extends Instrumentation {
             }
             runOnMainSync(() -> album.onPhotoSaved(first, date, false));
             await("首屏照片", () -> onUi(() -> first.equals(field(album, "displayedUri")) && albumSize(album) >= 60), ui);
+            onUi(() -> ((View) field(album, "deleteButton")).performClick());
+            await("删除前二次确认", () -> onUi(() -> hasText("删除这张照片？")), ui);
+            clickDialogText("取消");
+            await("取消删除", () -> onUi(() -> !hasText("删除这张照片？")
+                    && first.equals(field(album, "displayedUri"))), ui);
             onUi(() -> {
                 invoke(album, "showIndex", new Class<?>[]{int.class, int.class}, 5, 0);
                 if (field(album, "displayedUri") != null
@@ -462,6 +679,20 @@ public final class LensSmoke extends Instrumentation {
                 invoke(album, "setGridVisible", new Class<?>[]{boolean.class}, true);
                 return null;
             });
+            await("长按灯箱照片", () -> onUi(() -> {
+                GridView grid = (GridView) field(album, "gridView");
+                return grid.getChildCount() > 0 && grid.getOnItemLongClickListener().onItemLongClick(
+                        grid, grid.getChildAt(0), grid.getFirstVisiblePosition(), 0);
+            }), ui);
+            await("照片操作菜单图标", () -> onUi(() -> {
+                for (String label : new String[]{"查看大图", "分享", "查看色卡", "在相册中打开", "删除"}) {
+                    TextView item = dialogText(label);
+                    if (item == null || item.getCompoundDrawablesRelative()[0] == null
+                            || item.getHeight() < ui.dp(48)) return false;
+                }
+                return true;
+            }), ui);
+            clickDialogText("取消");
             for (int i = 0; i < 5 && !onUi(() -> albumContains(album, oldest)); i++) {
                 int count = onUi(() -> {
                     int size = albumSize(album);
@@ -474,12 +705,15 @@ public final class LensSmoke extends Instrumentation {
                 throw new AssertionError("相册无法浏览第 200 张之后的照片");
             }
             PhotoStore.rememberPick(activity, oldest, new ScenePalette.Point(.25f, .75f), 0xff000000);
+            PhotoStore.rememberReference(activity, oldest, 0xff21708e);
             if (PhotoStore.pickedPreview(activity, oldest) != 0xff000000
+                    || PhotoStore.reference(activity, oldest) != 0xff21708e
                     || PhotoStore.pickedPoint(activity, oldest) == null
                     || PhotoStore.pickedPreview(activity, first) != 0) {
                 throw new AssertionError("拾色记录没有与照片对应");
             }
             if (PhotoStore.deletePhoto(activity, oldest) != PhotoStore.DeleteResult.DELETED
+                    || PhotoStore.reference(activity, oldest) != 0
                     || PhotoStore.pickedPreview(activity, oldest) != 0 || PhotoStore.pickedPoint(activity, oldest) != null
                     || mediaExists(resolver, oldest) || mediaExists(resolver, negative) || !mediaExists(resolver, backup)) {
                 throw new AssertionError("删除操作未正确处理同名底片");
@@ -507,7 +741,8 @@ public final class LensSmoke extends Instrumentation {
                     throw new AssertionError("上一张照片的回调改变了当前快门状态");
                 }
                 invoke(activity, "stopPreview", new Class<?>[0]);
-                if (!Integer.valueOf(0).equals(field(activity, "pendingSaves"))) {
+                if (!Integer.valueOf(0).equals(field(activity, "pendingSaves"))
+                        || !Long.valueOf(0).equals(field(activity, "pendingRawBytes"))) {
                     throw new AssertionError("等待原彩预览时取消拍摄留下了保存任务");
                 }
                 invoke(activity, "begin", new Class<?>[0]);
@@ -685,12 +920,23 @@ public final class LensSmoke extends Instrumentation {
         if (firstLaunch && onUi(() -> hasText("新手指南") || hasText("返回设置"))) {
             throw new AssertionError("首次取景不应被指南遮挡");
         }
+        if (firstLaunch) {
+            if (!prefs.getBoolean("guideOffered", false)) throw new AssertionError("未提供首次取景提示");
+            if (prefs.getBoolean("guideShown", false)) throw new AssertionError("未拾色就将引导记为已读");
+            onUi(ui.pickupButton::performClick);
+            await("首次拾色引导", () -> prefs.getBoolean("guideShown", false)
+                    && onUi(() -> ui.pickReadout.isShown() && ui.shootColor.isShown()
+                    && hasText("色卡会标出这一点")), ui);
+            onUi(ui.pickupButton::performClick);
+            if (onUi(() -> ui.shootColor.isShown() || ui.endSeries.isShown()))
+                throw new AssertionError("未启用同色连拍时首页出现了额外按钮");
+        }
         boolean proInfo = prefs.getBoolean("showProInfo", false);
         boolean histogram = prefs.getBoolean("showHistogram", false);
         onUi(() -> { ui.mode.performClick(); return null; });
         clickDialogText("新手指南");
         await("新手指南", () -> onUi(() -> hasText("返回设置")), ui);
-        verifyGuideFooter("返回设置");
+        verifyFixedFooter("返回设置");
         screenshot(context, "guide");
         clickDialogText("返回设置");
         await("从指南返回设置", () -> onUi(() -> !hasText("返回设置") && hasText("完成")), ui);
@@ -699,11 +945,15 @@ public final class LensSmoke extends Instrumentation {
             TextView label = dialogText(version);
             return label != null && !label.isClickable();
         }), ui);
+        verifyFixedFooter("完成");
+        verifyDngOption(ui, true, dng);
         screenshot(context, "settings");
+        clickDialogText(DNG_OPTION);
         clickDialogText("专业拍摄参数");
         clickDialogText("直方图");
         clickDialogText("取消");
-        await("取消保留拍照辅助偏好", () -> onUi(() -> !hasText("完成"))
+        await("取消保留底片与拍照辅助偏好", () -> onUi(() -> !hasText("完成"))
+                && prefs.getBoolean("keepDng", !dng) == dng
                 && prefs.getBoolean("showProInfo", false) == proInfo
                 && prefs.getBoolean("showHistogram", false) == histogram, ui);
         onUi(() -> { ui.mode.performClick(); return null; });
@@ -713,14 +963,31 @@ public final class LensSmoke extends Instrumentation {
         await("完成保存拍照辅助偏好", () -> onUi(() -> !hasText("完成"))
                 && prefs.getBoolean("showProInfo", false) != proInfo
                 && prefs.getBoolean("showHistogram", false) != histogram, ui);
-        toggleDng(ui);
-        if (!waitFor(3000, () -> prefs.getBoolean("keepDng", dng) != dng))
-            throw new AssertionError("顶部存底片开关没有保存");
-        verifyQuickToggles(prefs, ui);
+        toggleDng(prefs, ui);
+        verifyModePreferences(prefs, ui);
         if (prefs.getString("last", "").isEmpty()) return;
         await("缩略图就绪", () -> onUi(ui.gallery::isEnabled), ui);
         onUi(() -> { ui.gallery.performClick(); return null; });
-        await("照片回看", () -> onUi(() -> hasText("在相册中打开")), ui);
+        await("照片回看", () -> onUi(() -> findContentDesc("在相册中打开") != null
+                && dialogText("色卡") != null && dialogText("色卡").isEnabled()
+                && dialogText("色卡").getWidth() > 0), ui);
+        if (!onUi(() -> {
+            ViewGroup row = (ViewGroup) dialogText("色卡").getParent();
+            String[] labels = {"分享", "色卡", "相册", "删除"};
+            if (row.getChildCount() != labels.length) return false;
+            for (int i = 0; i < labels.length; i++) {
+                if (!(row.getChildAt(i) instanceof android.widget.Button b)
+                        || !labels[i].contentEquals(b.getText()) || b.getCompoundDrawables()[1] == null
+                        || b.getWidth() < ui.dp(48) || b.getHeight() < ui.dp(48) || !b.isEnabled()
+                        || !b.isClickable() || b.getContentDescription() == null || b.getLineCount() != 1)
+                    return false;
+            }
+            return true;
+        })) throw new AssertionError("回看操作栏图标、触控范围或无障碍标签异常");
+        if (Boolean.parseBoolean(args.getString("toolbar", "false"))) {
+            saveToolbar(context, ui, false);
+            saveToolbar(context, ui, true);
+        }
         screenshot(context, "review");
         if (Boolean.parseBoolean(args.getString("screenshots", "false"))) {
             onUi(() -> clickContentDesc("全部照片"));
@@ -734,19 +1001,24 @@ public final class LensSmoke extends Instrumentation {
             clickDialogText("暗房炭黑");
             screenshot(context, "printdark");
             getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
-            await("关闭色卡", () -> onUi(() -> !hasText("暗房炭黑") && hasText("在相册中打开")), ui);
+            await("关闭色卡", () -> onUi(() -> !hasText("暗房炭黑") && findContentDesc("在相册中打开") != null), ui);
         }
         boolean returned = onUi(() -> clickContentDesc("回到取景"));
-        if (!returned || !waitFor(4000, () -> onUi(() -> !hasText("在相册中打开"))))
+        if (!returned || !waitFor(4000, () -> onUi(() -> findContentDesc("在相册中打开") == null)))
             throw new AssertionError("未返回取景");
     }
 
     private boolean clickContentDesc(String desc) {
+        View target = findContentDesc(desc);
+        return target != null && target.performClick();
+    }
+
+    private View findContentDesc(String desc) {
         java.util.ArrayList<View> matches = new java.util.ArrayList<>();
         for (View root : WindowInspector.getGlobalWindowViews()) {
             root.findViewsWithText(matches, desc, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
         }
-        return matches.stream().filter(View::isShown).findFirst().map(View::performClick).orElse(false);
+        return matches.stream().filter(View::isShown).findFirst().orElse(null);
     }
 
     private void verifyHeaderTargets(CameraScreen ui) {
@@ -756,7 +1028,8 @@ public final class LensSmoke extends Instrumentation {
         if (icons[0] == null || icons[2] == null || tone.getPaint().measureText(tone.getText().toString()) > available + 1) {
             throw new AssertionError("影调按钮图标缺失或文字显示不全");
         }
-        for (View button : new View[]{ui.filterButton, ui.dngToggle, ui.gridButton, ui.mode}) {
+        for (View button : new View[]{ui.filterButton, ui.hdrToggle, ui.gridButton, ui.mode}) {
+            if (button == ui.hdrToggle && android.os.Build.VERSION.SDK_INT < 34) continue;
             Rect bounds = new Rect(0, 0, button.getWidth(), button.getHeight());
             ui.offsetDescendantRectToMyCoords(button, bounds);
             if (bounds.width() < ui.dp(48) || bounds.height() < ui.dp(48)
@@ -766,55 +1039,63 @@ public final class LensSmoke extends Instrumentation {
         }
     }
 
-    private void verifyGuideFooter(String text) {
+    private void verifyFixedFooter(String text) {
         if (!waitFor(4000, () -> onUi(() -> {
             TextView action = dialogText(text);
             Rect visible = new Rect();
             return action != null && action.getHeight() > 0 && action.getGlobalVisibleRect(visible)
                     && visible.height() == action.getHeight();
-        }))) throw new AssertionError("首次打开指南时底部按钮未完全显示：" + text);
+        }))) throw new AssertionError("底部按钮未完全显示：" + text);
 
         onUi(() -> {
             TextView action = dialogText(text);
             ViewGroup sheet = (ViewGroup) action.getParent();
+            if (!(sheet.getChildAt(0) instanceof ScrollView)) sheet = (ViewGroup) sheet.getParent();
             ScrollView body = (ScrollView) sheet.getChildAt(0);
-            int top = action.getTop();
+            Rect beforeScroll = new Rect();
+            action.getGlobalVisibleRect(beforeScroll);
             int before = body.getScrollY();
             body.scrollTo(0, body.getChildAt(0).getHeight());
             if (body.getChildAt(0).getHeight() > body.getHeight() && body.getScrollY() == before) {
-                throw new AssertionError("长指南正文无法滚动");
+                throw new AssertionError("面板正文无法滚动");
             }
-            if (action.getTop() != top || !action.isShown()) {
-                throw new AssertionError("底部按钮随指南正文滚动");
+            Rect afterScroll = new Rect();
+            if (!action.getGlobalVisibleRect(afterScroll) || !beforeScroll.equals(afterScroll)) {
+                throw new AssertionError("底部按钮随正文滚动");
             }
             body.scrollTo(0, 0);
             return null;
         });
     }
 
-    private void verifyQuickToggles(SharedPreferences prefs, CameraScreen ui) {
+    private void verifyDngOption(CameraScreen ui, boolean enabled, boolean checked) {
+        await("底片保存选项状态", () -> onUi(() -> dialogText(DNG_OPTION) instanceof CheckBox box
+                && box.isEnabled() == enabled && box.isChecked() == checked), ui);
+    }
+
+    private void verifyModePreferences(SharedPreferences prefs, CameraScreen ui) {
         boolean dng = prefs.getBoolean("keepDng", false);
         boolean hdr = prefs.getBoolean("ultraHdr", false);
         onUi(() -> { ui.mode.performClick(); return null; });
+        verifyDngOption(ui, true, dng);
         clickDialogText("极速快拍");
+        verifyDngOption(ui, false, dng);
         clickDialogText("完成");
-        await("快拍开关均不可用", () -> onUi(() -> prefs.getBoolean("sameFrame", false) && !hasText("完成")
-                && "仅 JPG".contentEquals(ui.dngToggle.getText())
-                && !ui.hdrToggle.isEnabled() && !ui.dngToggle.isEnabled()
-                && !ui.hdrToggle.isSelected() && !ui.dngToggle.isSelected()), ui);
+        await("快拍暂停亮彩", () -> onUi(() -> prefs.getBoolean("sameFrame", false) && !hasText("完成")
+                && !ui.hdrToggle.isEnabled() && !ui.hdrToggle.isSelected()), ui);
         onUi(() -> {
             ui.hdrToggle.performClick();
-            ui.dngToggle.performClick();
             ui.mode.performClick();
             return null;
         });
+        verifyDngOption(ui, false, dng);
         if (prefs.getBoolean("keepDng", !dng) != dng || prefs.getBoolean("ultraHdr", !hdr) != hdr)
             throw new AssertionError("快拍模式修改了原彩开关偏好");
         clickDialogText("原彩直出");
+        verifyDngOption(ui, true, dng);
         clickDialogText("完成");
-        await("恢复原彩开关", () -> onUi(() -> !prefs.getBoolean("sameFrame", true) && !hasText("完成")
-                && (dng ? "RAW 开" : "RAW 关").contentEquals(ui.dngToggle.getText())
-                && ui.dngToggle.isEnabled() && ui.dngToggle.isSelected() == dng
+        await("恢复原彩直出的底片和亮彩偏好", () -> onUi(() -> !prefs.getBoolean("sameFrame", true) && !hasText("完成")
+                && prefs.getBoolean("keepDng", !dng) == dng
                 && (android.os.Build.VERSION.SDK_INT < 34 || ui.hdrToggle.isEnabled()
                 && ui.hdrToggle.isSelected() == hdr)), ui);
     }
@@ -825,6 +1106,52 @@ public final class LensSmoke extends Instrumentation {
             root.findViewsWithText(matches, text, View.FIND_VIEWS_WITH_TEXT);
         }
         return matches.stream().anyMatch(View::isShown);
+    }
+
+    // Render only the controls. Keep the photographer's image and filmstrip out of test artifacts.
+    private void saveToolbar(Context context, CameraScreen ui, boolean compact) throws Exception {
+        Bitmap image = onUi(() -> {
+            ViewGroup row = (ViewGroup) dialogText("色卡").getParent();
+            // Measure the real controls offscreen, restoring their bounds before the next draw.
+            int width = row.getWidth(), height = row.getHeight();
+            int left = row.getLeft(), top = row.getTop();
+            int px = android.util.TypedValue.COMPLEX_UNIT_PX;
+            float regular = ((TextView) row.getChildAt(0)).getTextSize();
+            try {
+                if (compact) {
+                    for (int i = 0; i < row.getChildCount(); i++)
+                        ((TextView) row.getChildAt(i)).setTextSize(px, ui.dp(24));
+                    row.measure(View.MeasureSpec.makeMeasureSpec(ui.dp(320), View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    row.layout(0, 0, row.getMeasuredWidth(), row.getMeasuredHeight());
+                }
+                for (int i = 0; i < row.getChildCount(); i++) {
+                    TextView b = (TextView) row.getChildAt(i);
+                    if (b.getWidth() < ui.dp(48) || b.getHeight() < ui.dp(48) || b.getLineCount() != 1
+                            || b.getLayout().getEllipsisCount(0) > 0) return null;
+                }
+                Bitmap copy = Bitmap.createBitmap(row.getWidth(), row.getHeight(), Bitmap.Config.ARGB_8888);
+                copy.eraseColor(CameraScreen.PANEL);
+                row.draw(new android.graphics.Canvas(copy));
+                return copy;
+            } finally {
+                if (compact) {
+                    for (int i = 0; i < row.getChildCount(); i++)
+                        ((TextView) row.getChildAt(i)).setTextSize(px, regular);
+                    row.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+                    row.layout(left, top, left + width, top + height);
+                    row.requestLayout();
+                }
+            }
+        });
+        if (image == null) throw new AssertionError("暗房底栏按钮挤压或文字截断");
+        String state = compact ? "actions-320" : "actions";
+        try (FileOutputStream out = new FileOutputStream(new File(context.getCacheDir(), "ui-" + state + ".png"))) {
+            image.compress(Bitmap.CompressFormat.PNG, 100, out);
+        } finally {
+            image.recycle();
+        }
     }
 
     private void screenshot(Context context, String state) throws Exception {
@@ -901,9 +1228,17 @@ public final class LensSmoke extends Instrumentation {
         return bias.get();
     }
 
-    private void toggleDng(CameraScreen ui) {
-        await("顶部存底片开关", () -> onUi(ui.dngToggle::isEnabled), ui);
-        onUi(ui.dngToggle::performClick);
+    private void toggleDng(SharedPreferences prefs, CameraScreen ui) {
+        boolean before = prefs.getBoolean("keepDng", false);
+        await("拍摄设置入口", () -> onUi(ui.mode::isEnabled), ui);
+        onUi(ui.mode::performClick);
+        verifyDngOption(ui, true, before);
+        clickDialogText(DNG_OPTION);
+        verifyDngOption(ui, true, !before);
+        clickDialogText("完成");
+        await("保存底片偏好", () -> !prefs.getBoolean("sameFrame", true)
+                && prefs.getBoolean("keepDng", before) != before && onUi(() -> !hasText("完成")
+                && ui.mode.getContentDescription().toString().contains("原彩直出")), ui);
     }
 
     private void clickDialogText(String text) {
@@ -941,12 +1276,16 @@ public final class LensSmoke extends Instrumentation {
         return null;
     }
 
-    private void checkLens(Context context, SharedPreferences prefs, CameraScreen ui,
-                           String name, boolean checkDng, boolean paired) throws Exception {
+    private void selectLens(CameraScreen ui, String name) {
         await("镜头列表 " + name, () -> onUi(() -> ui.shutter.isEnabled() && lens(ui, name) != null), ui);
         onUi(() -> { View choice = lens(ui, name); if (!choice.isSelected()) choice.performClick(); return null; });
         await("RAW 镜头就绪 " + name, () -> onUi(() -> ui.shutter.isEnabled() && lens(ui, name) != null && lens(ui, name).isSelected()
                 && ui.mode.getContentDescription().toString().contains("原彩直出")), ui);
+    }
+
+    private void checkLens(Context context, SharedPreferences prefs, CameraScreen ui,
+                           String name, boolean checkDng, boolean paired) throws Exception {
+        selectLens(ui, name);
         boolean proof = waitFor(7500, () -> onUi(() -> ui.rawPreview.getVisibility() == View.VISIBLE));
         String old = prefs.getString("last", "");
         long start = SystemClock.elapsedRealtime();
@@ -954,6 +1293,12 @@ public final class LensSmoke extends Instrumentation {
         await("JPEG 落盘 " + name, () -> !old.equals(prefs.getString("last", "")), ui);
         Uri uri = Uri.parse(prefs.getString("last", ""));
         ContentResolver resolver = context.getContentResolver();
+        verifyOutput(resolver, uri, name, checkDng, paired, start);
+        if (!proof) throw new AssertionError(name + " RAW 预览未出现");
+    }
+
+    private void verifyOutput(ContentResolver resolver, Uri uri, String name, boolean checkDng,
+                              boolean paired, long start) throws Exception {
         BitmapFactory.Options size = new BitmapFactory.Options();
         size.inJustDecodeBounds = true;
         try (InputStream in = resolver.openInputStream(uri)) { BitmapFactory.decodeStream(in, null, size); }
@@ -976,8 +1321,8 @@ public final class LensSmoke extends Instrumentation {
             if (paired) verifyBaseline(resolver, uri, exif);
             sendLine(name + " JPEG " + size.outWidth + "x" + size.outHeight + " | " +
                     focal + " mm focal | " +
-                    "ISO " + exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS) + " | " +
-                    (SystemClock.elapsedRealtime() - start) + " ms | RAW preview " + proof);
+                    "ISO " + exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS) +
+                    (start < 0 ? "" : " | " + (SystemClock.elapsedRealtime() - start) + " ms (含校验)"));
         }
         try (InputStream in = resolver.openInputStream(uri)) {
             ByteArrayOutputStream headBytes = new ByteArrayOutputStream();
@@ -1011,7 +1356,6 @@ public final class LensSmoke extends Instrumentation {
             throw new AssertionError("底片开关与实际 RAW 文件不一致 " + name);
         }
         if (checkDng) verifyDng(resolver, uri);
-        if (!proof) throw new AssertionError(name + " RAW 预览未出现");
     }
 
     private void verifyBaseline(ContentResolver resolver, Uri jpeg, ExifInterface natural) throws Exception {
@@ -1111,6 +1455,11 @@ public final class LensSmoke extends Instrumentation {
     private boolean waitFor(long duration, Supplier<Boolean> check) {
         long end = SystemClock.elapsedRealtime() + duration;
         while (SystemClock.elapsedRealtime() < end) {
+            if (samplingSeries) {
+                Runtime vm = Runtime.getRuntime();
+                peakJavaBytes = Math.max(peakJavaBytes, vm.totalMemory() - vm.freeMemory());
+                peakNativeBytes = Math.max(peakNativeBytes, android.os.Debug.getNativeHeapAllocatedSize());
+            }
             if (check.get()) return true;
             SystemClock.sleep(80);
         }

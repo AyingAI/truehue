@@ -36,6 +36,10 @@ public final class ColorFidelityCheck {
     }
 
     private static int render(float[] rgb, boolean p3, int mm) {
+        return render(rgb, p3, mm, PhotoFilter.ORIGINAL);
+    }
+
+    private static int render(float[] rgb, boolean p3, int mm, PhotoFilter tone) {
         int width = 20;
         short[] data = new short[width * width];
         for (int y = 0; y < width; y++) for (int x = 0; x < width; x++) {
@@ -47,6 +51,7 @@ public final class ColorFidelityCheck {
                 null, 0, 0);
         BayerPipeline.Options opt = new BayerPipeline.Options();
         opt.natural = true;
+        opt.filter = tone;
         opt.sceneEv = 12;
         opt.wideGamut = p3;
         opt.equivalentMm = mm;
@@ -79,6 +84,42 @@ public final class ColorFidelityCheck {
         System.out.printf(Locale.ROOT, "%s %d patches, absolute OKLab hue error median %.3f°, P95 %.3f°, max %.3f°, lens mismatches %d%n",
                 p3 ? "Display P3" : "sRGB", i, errors[i / 2], p95, errors[i - 1], mismatches);
         if (mismatches != 0 || p95 > 2.0 || errors[i-1] > 4.0) throw new AssertionError("RAW midtone hue drift");
+    }
+
+    // Exercise the shoulder separately. Channel-by-channel rolloff can rotate
+    // a saturated sign or flower even when the midtone check is perfect.
+    private static void checkBrightColors(boolean p3, PhotoFilter tone) {
+        double[] errors = new double[4 * 6 * 16];
+        int n = 0;
+        for (float level : new float[]{.38f, .60f, .82f, .96f}) {
+            for (int axis = 0; axis < 3; axis++) for (int side = 0; side < 2; side++) {
+                for (int j = 0; j < 16; j++) {
+                    float[] rgb = new float[3];
+                    rgb[axis] = level;
+                    rgb[(axis + 1 + side) % 3] = level * .08f;
+                    rgb[(axis + 2 - side) % 3] = level * (.08f + .92f * (j + .5f) / 16);
+                    int pixel = render(rgb, p3, 23, tone);
+                    errors[n++] = hueError(hue(rgb[0], rgb[1], rgb[2], false), pixel, p3);
+                }
+            }
+        }
+        Arrays.sort(errors);
+        double p95 = errors[(int)Math.ceil(n * .95) - 1];
+        System.out.printf(Locale.ROOT, "%s %s %d bright patches, hue error median %.3f°, P95 %.3f°, max %.3f°%n",
+                p3 ? "Display P3" : "sRGB", tone.id, n, errors[n / 2], p95, errors[n - 1]);
+        if (p95 > 1.0 || errors[n - 1] > 2.0) throw new AssertionError("RAW highlight hue drift");
+    }
+
+    private static void checkEncoding() {
+        for (int i = 0; i <= 65536; i++) {
+            float v = i / 65536f;
+            double encoded = v <= .0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - .055;
+            int expected = (int) Math.round(255 * encoded);
+            if (PhotoFilter.ORIGINAL.encode(v, v, v) != (0xff000000 | expected * 0x010101)) {
+                throw new AssertionError("Incorrect sRGB encoding at " + i);
+            }
+        }
+        System.out.println("PASS: all 65537 linear inputs match the sRGB transfer function");
     }
 
     private static void checkToneGrid() {
@@ -156,6 +197,11 @@ public final class ColorFidelityCheck {
     public static void main(String[] args) {
         checkMidtones(false);
         checkMidtones(true);
+        for (PhotoFilter tone : PhotoFilter.values()) {
+            checkBrightColors(false, tone);
+            checkBrightColors(true, tone);
+        }
+        checkEncoding();
         checkToneGrid();
         checkRamps();
         checkWhiteBalance();

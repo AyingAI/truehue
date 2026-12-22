@@ -29,7 +29,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         void onFrameReady();
         void onHighlightMeter(boolean protect);
         default void onHistogram(float[] bins, float clipFraction) {}
-        default void onSceneLight(int[] swatches) {}
+        default void onSceneLight(int[] swatches, int reference, int match) {}
         default void onSceneMotion() {}
         default void onLoupe(ScenePalette.Point at, int[] patch) {}
         default void onPickupUnavailable() {}
@@ -126,6 +126,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
     private long sampleTime;
     private boolean samplesFailed;
     private final int[] scene = new int[METER_WIDTH * METER_HEIGHT];
+    private volatile int colorReference;
 
     // All camera texture and OpenGL state below belongs to the GLSurfaceView render thread.
     private SurfaceTexture input;
@@ -151,11 +152,15 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         });
     }
 
+    void setColorReference(int color) {
+        colorReference = color;
+    }
+
     void setFilter(PhotoFilter selected) {
         view.queueEvent(() -> {
             filter = selected;
             splitPos = 0f;
-            view.requestRender();
+            if (hasFrame) view.requestRender();
         });
     }
 
@@ -166,7 +171,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             if (warmth == wbWarmth && tint == wbTint) return;
             wbWarmth = warmth;
             wbTint = tint;
-            view.requestRender();
+            if (hasFrame) view.requestRender();
         });
     }
 
@@ -175,7 +180,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
         view.queueEvent(() -> {
             if (Math.abs(clamped - previewZoom) >= 0.002f) {
                 previewZoom = clamped;
-                view.requestRender();
+                if (hasFrame) view.requestRender();
             }
         });
     }
@@ -219,7 +224,7 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             imageWidth = swap ? height : width;
             imageHeight = swap ? width : height;
             hasFrame = false;
-            view.requestRender();
+            if (pendingFrame.get()) view.requestRender();
         });
     }
 
@@ -308,9 +313,6 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
 
     @Override
     public void onDrawFrame(GL10 gl) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glClearColor(0f, 0f, 0f, 1f);
-        glClear(GL_COLOR_BUFFER_BIT);
         if (failed || input == null || viewWidth == 0 || viewHeight == 0 ||
                 imageWidth <= 0 || imageHeight <= 0) return;
 
@@ -326,6 +328,9 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
             }
             if (!hasFrame) return;
 
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glClearColor(0f, 0f, 0f, 1f);
+            glClear(GL_COLOR_BUFFER_BIT);
             float scale = Math.min((float) viewWidth / imageWidth, (float) viewHeight / imageHeight);
             int width = Math.max(1, Math.round(imageWidth * scale));
             int height = Math.max(1, Math.round(imageHeight * scale));
@@ -348,7 +353,8 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 }
             }
-            if (!reviewing) {
+            // Present the incoming lens before asking the GPU for any readback.
+            if (!reviewing && !firstFrame) {
                 if (newFrame) updateMeter(epoch);
                 if (sampleSink != null) updateToneSamples(epoch);
             }
@@ -456,12 +462,14 @@ public final class FrameRenderer implements GLSurfaceView.Renderer {
                         sample = readMeterPixels(true);
                     }
                     for (int i = 0; i < scene.length; i++) scene[i] = ScenePalette.argb(sample, i * 4);
+                    int reference = colorReference;
                     palettePending.set(true);
                     PALETTES.execute(() -> {
                         try {
                             int[] palette = ScenePalette.extract(scene);
+                            int match = ScenePalette.match(scene, reference, 3);
                             notifyCurrent(epoch, () -> {
-                                if (!reviewing) listener.onSceneLight(palette);
+                                if (!reviewing) listener.onSceneLight(palette, reference, match);
                             });
                         } finally {
                             palettePending.set(false);

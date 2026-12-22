@@ -55,11 +55,16 @@ final class CameraScreen extends LinearLayout {
     final FrameLayout viewport, surfaceHost;
     final FinderOverlay overlay;
     final TextView prompt, action, status, dimensions, telemetry, evBadge;
-    final TextView hdrToggle, dngToggle;
+    final TextView hdrToggle;
     final FrameLayout gallery;
     final Mark mode, gridButton;
     final TextView filterButton;
     final ColorCodeBar pickReadout;
+    final TextView shootColor, endSeries;
+    private final LinearLayout pickTray, seriesBar;
+    private final TextView seriesLabel;
+    private int reference, seriesCount;
+    private boolean hasMatch;
     final LightControls light;
     final LightControls.Fan pickupButton;
     final ShutterButton shutter;
@@ -76,7 +81,6 @@ final class CameraScreen extends LinearLayout {
     private final LinearLayout header, deck, metaStrip;
     private final FrameLayout stageFrame, printCard;
     private final LinearLayout lensRow, zoomTray, filterTray, evTray, wbTray;
-    private final View hdrDivider;
     private final Mark galleryMark;
     private final DarkroomWellView darkroomWell;
     private final SafelightJewel safelightJewel;
@@ -149,28 +153,16 @@ final class CameraScreen extends LinearLayout {
         filterButton.setStateDescription("已收起");
         quickChips.addView(filterButton, new LayoutParams(-2, dp(48)));
 
-        hdrDivider = headerDivider(context);
-        quickChips.addView(hdrDivider, dividerLp());
-
         hdrToggle = pill("亮彩", 11, MUTED, 0, 0);
         hdrToggle.setMinHeight(dp(48));
         hdrToggle.setMinWidth(dp(48));
         hdrToggle.setContentDescription("高光亮彩开关，原 ProXDR");
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            quickChips.addView(headerDivider(context), dividerLp());
+        } else {
             hdrToggle.setVisibility(GONE);
-            hdrDivider.setVisibility(GONE);
         }
         quickChips.addView(hdrToggle, new LayoutParams(-2, -2));
-
-        quickChips.addView(headerDivider(context), dividerLp());
-
-        dngToggle = pill("RAW 关", 11, MUTED, 0, 0);
-        dngToggle.setMinHeight(dp(48));
-        dngToggle.setContentDescription("同时保存 RAW 底片（DNG）");
-        dngToggle.setMinWidth((int) Math.ceil(Math.max(dngToggle.getPaint().measureText("RAW 关"),
-                dngToggle.getPaint().measureText("仅 JPG"))) + dngToggle.getPaddingLeft() + dngToggle.getPaddingRight());
-        dngToggle.setMinWidth(Math.max(dngToggle.getMinWidth(), dp(52)));
-        quickChips.addView(dngToggle, new LayoutParams(-2, -2));
 
         gridButton = headerButton(headerTools, Mark.GRID, 7, "构图辅助线与水平仪", "辅助线与水平仪");
         mode = headerButton(headerTools, Mark.SETTINGS, 7, "拍摄设置", "拍摄设置");
@@ -214,6 +206,33 @@ final class CameraScreen extends LinearLayout {
         shutter = new ShutterButton(context);
         light = new LightControls(context, shutter);
         viewport.addView(light.loupe, new FrameLayout.LayoutParams(-1, -1));
+
+        // Only an active series has a reference. It lives above the finder
+        // and never changes its aspect ratio or the normal focus gesture.
+        seriesBar = new LinearLayout(context);
+        seriesBar.setGravity(Gravity.CENTER_VERTICAL);
+        seriesBar.setBackground(rounded(0xd9151617, 16, 0x30ffffff));
+        seriesBar.setPaddingRelative(dp(10), 0, dp(2), 0);
+        seriesBar.setVisibility(GONE);
+        FrameLayout.LayoutParams seriesLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        seriesLp.setMargins(dp(10), dp(10), dp(94), 0);
+        viewport.addView(seriesBar, seriesLp);
+        seriesLabel = label("", 12, INK);
+        seriesLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        seriesLabel.setCompoundDrawablePadding(dp(7));
+        seriesLabel.setFontFeatureSettings("tnum");
+        seriesLabel.setMaxLines(1);
+        seriesLabel.setEllipsize(TextUtils.TruncateAt.END);
+        seriesBar.addView(seriesLabel, new LayoutParams(-2, -2, 1));
+        endSeries = label("结束", 12, ACCENT);
+        endSeries.setGravity(Gravity.CENTER);
+        endSeries.setContentDescription("结束同色连拍");
+        endSeries.setFocusable(true);
+        endSeries.setBackground(ripple(16));
+        endSeries.setMinWidth(dp(48));
+        endSeries.setMinHeight(dp(48));
+        endSeries.setPaddingRelative(dp(9), 0, dp(9), 0);
+        seriesBar.addView(endSeries, new LayoutParams(-2, -2));
 
         LinearLayout message = column();
         viewport.addView(message, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
@@ -282,9 +301,22 @@ final class CameraScreen extends LinearLayout {
         trayLp.setMargins(dp(14), dp(1), dp(14), 0);
         deck.addView(trayHost, trayLp);
 
+        pickTray = new LinearLayout(context);
+        pickTray.setGravity(Gravity.CENTER_VERTICAL);
+        pickTray.setVisibility(GONE);
+        trayHost.addView(pickTray, new FrameLayout.LayoutParams(-1, dp(78), Gravity.CENTER));
         pickReadout = new ColorCodeBar(this);
-        pickReadout.setVisibility(GONE);
-        trayHost.addView(pickReadout, new FrameLayout.LayoutParams(-1, dp(78), Gravity.CENTER));
+        pickTray.addView(pickReadout, new LayoutParams(0, -1, 1));
+        shootColor = label("拍同色", 13, ACCENT);
+        shootColor.setGravity(Gravity.CENTER);
+        shootColor.setContentDescription("以当前色号为参照，开始同色连拍");
+        shootColor.setBackground(rounded(ACCENT_PILL, 14, 0));
+        shootColor.setForeground(ripple(14));
+        shootColor.setFocusable(true);
+        shootColor.setMinHeight(dp(48));
+        shootColor.setMinWidth(dp(72));
+        shootColor.setPaddingRelative(dp(8), 0, dp(8), 0);
+        pickTray.addView(shootColor, new LayoutParams(-2, -2));
 
         lensRow = new LinearLayout(context);
         lensRow.setOrientation(HORIZONTAL);
@@ -510,15 +542,10 @@ final class CameraScreen extends LinearLayout {
         deck.setBackgroundColor(titanium ? TITANIUM_BG : BG);
         mode.setTintOverride(0xffddd7cd);
         gridButton.setTintOverride(0xffddd7cd);
-        updateHeaderPillsForTheme();
+        styleHeaderPill(hdrToggle, hdrToggle.isSelected());
         filterButton.invalidate();
         evChip.invalidate();
         wbChip.invalidate();
-    }
-
-    private void updateHeaderPillsForTheme() {
-        styleHeaderPill(hdrToggle, hdrToggle.isSelected());
-        styleHeaderPill(dngToggle, dngToggle.isSelected());
     }
 
     private void styleHeaderPill(TextView pill, boolean active) {
@@ -614,14 +641,6 @@ final class CameraScreen extends LinearLayout {
         pill.setEnabled(enabled);
         pill.setAlpha(enabled ? 1f : .48f);
         pill.setStateDescription(!available ? "当前拍摄模式下不可用" : active ? "已开启" : "已关闭");
-    }
-
-    void updateRawToggle(boolean configured, boolean raw, boolean keepDng, boolean enabled) {
-        updateQuickToggle(dngToggle, raw, keepDng, enabled);
-        String label = !configured ? "RAW …" : !raw ? "仅 JPG" : keepDng ? "RAW 开" : "RAW 关";
-        if (!TextUtils.equals(dngToggle.getText(), label)) dngToggle.setText(label);
-        dngToggle.setStateDescription(!configured ? "正在连接镜头" : !raw ? "当前仅保存 JPEG"
-                : keepDng ? "同时保存 JPEG 和 DNG" : "仅保存 JPEG，点按加存 DNG");
     }
 
     void setProInfoVisible(boolean visible) {
@@ -770,6 +789,24 @@ final class CameraScreen extends LinearLayout {
         }
     }
 
+    void setSeries(int color, int count, boolean matched) {
+        if (reference == color && seriesCount == count && matched == hasMatch) return;
+        if (reference != color && color != 0) {
+            GradientDrawable swatch = rounded(color, 6, 0x80ffffff);
+            swatch.setBounds(0, 0, dp(23), dp(23));
+            seriesLabel.setCompoundDrawablesRelative(swatch, null, null, null);
+        }
+        reference = color;
+        seriesCount = count;
+        hasMatch = matched;
+        seriesBar.setVisibility(reference != 0 && activeTray != TRAY_PICK ? VISIBLE : GONE);
+        if (reference == 0) return;
+        seriesLabel.setText(getResources().getString(matched
+                ? R.string.series_match_count : R.string.series_reference_count, count));
+        seriesLabel.setContentDescription("参照色 " + ScenePalette.hex(color)
+                + (matched ? "，取景中有相近色" : "") + "，已拍 " + count + " 张");
+    }
+
     void showTray(int tray) {
         removeCallbacks(collapseZoomTask);
         int prevTray = activeTray;
@@ -781,14 +818,14 @@ final class CameraScreen extends LinearLayout {
         lensRow.setVisibility(tray == TRAY_LENS ? VISIBLE : (tray == TRAY_ZOOM ? INVISIBLE : GONE));
         lensBar.setVisibility(hasLenses ? (tray == TRAY_LENS ? VISIBLE : (tray == TRAY_ZOOM ? INVISIBLE : GONE)) : GONE);
         View target = switch (tray) {
-            case TRAY_PICK -> pickReadout;
+            case TRAY_PICK -> pickTray;
             case TRAY_ZOOM -> zoomTray;
             case TRAY_FILTER -> filterTray;
             case TRAY_EV -> evTray;
             case TRAY_WB -> wbTray;
             default -> lensRow;
         };
-        for (View drawer : new View[]{lensRow, zoomTray, filterTray, evTray, wbTray, pickReadout}) {
+        for (View drawer : new View[]{lensRow, zoomTray, filterTray, evTray, wbTray, pickTray}) {
             if (drawer != target) {
                 drawer.animate().cancel();
                 drawer.setAlpha(1f);
@@ -812,6 +849,7 @@ final class CameraScreen extends LinearLayout {
             lensBar.invalidate();
         }
         if (prevTray != tray) pickReadout.reset();
+        seriesBar.setVisibility(reference != 0 && tray != TRAY_PICK ? VISIBLE : GONE);
         light.setPicking(tray == TRAY_PICK);
         // Clear the sample area without resetting the user's framing aids or AF lock.
         overlay.setVisibility(tray == TRAY_PICK ? INVISIBLE : VISIBLE);
@@ -910,19 +948,20 @@ final class CameraScreen extends LinearLayout {
         }
     }
 
-    void clearTransitionSnapshot(boolean animate) {
+    private void clearTransitionSnapshot(boolean animate, Runnable onClear) {
         transitionCover.animate().cancel();
         if (transitionCover.getVisibility() != VISIBLE) {
             if (transitionBitmap != null && !transitionBitmap.isRecycled()) {
                 transitionBitmap.recycle();
             }
             transitionBitmap = null;
+            if (onClear != null) onClear.run();
             return;
         }
         if (animate && ValueAnimator.areAnimatorsEnabled()) {
             transitionCover.animate().alpha(0f).scaleX(transitionScale).scaleY(transitionScale)
-                    .setDuration(180).setInterpolator(EASE_OUT)
-                    .withEndAction(() -> clearTransitionSnapshot(false)).start();
+                    .setDuration(90).setInterpolator(EASE_OUT)
+                    .withEndAction(() -> clearTransitionSnapshot(false, onClear)).start();
         } else {
             transitionCover.setVisibility(GONE);
             transitionCover.setAlpha(1f);
@@ -933,23 +972,28 @@ final class CameraScreen extends LinearLayout {
                 transitionBitmap.recycle();
             }
             transitionBitmap = null;
+            if (onClear != null) onClear.run();
         }
     }
 
     void coverFinder() {
-        clearTransitionSnapshot(false);
+        clearTransitionSnapshot(false, null);
         curtain.animate().cancel();
         curtain.setAlpha(1f);
         exposureBlink.cancel();
     }
 
-    void revealFinder() {
-        clearTransitionSnapshot(true);
+    void revealFinder(Runnable onRevealed) {
         curtain.animate().cancel();
+        boolean covered = curtain.getAlpha() > 0f;
+        clearTransitionSnapshot(true, covered ? null : onRevealed);
+        if (!covered) return;
         if (!ValueAnimator.areAnimatorsEnabled()) {
             curtain.setAlpha(0f);
+            if (onRevealed != null) onRevealed.run();
         } else {
-            curtain.animate().alpha(0f).setDuration(170).setInterpolator(EASE_OUT).start();
+            curtain.animate().alpha(0f).setDuration(170).setInterpolator(EASE_OUT)
+                    .withEndAction(onRevealed).start();
         }
     }
 
@@ -1079,6 +1123,8 @@ final class CameraScreen extends LinearLayout {
         shutter.setAlpha(ready ? 1f : .36f);
         pickupButton.setEnabled(ready && !busy);
         pickupCaption.setEnabled(ready && !busy);
+        shootColor.setEnabled(ready && !busy);
+        shootColor.setAlpha(ready && !busy ? 1f : .45f);
         pickupButton.setAlpha(ready ? 1f : .45f);
         filterButton.setEnabled(ready && !busy);
         filterButton.setAlpha(ready && !busy ? 1f : .45f);
@@ -1859,6 +1905,7 @@ final class CameraScreen extends LinearLayout {
     final class DialWheel extends View {
         private final float minVal, maxVal, step;
         private final boolean wbGradient;
+        private LinearGradient temperatureScale;
         private final Bitmap knobBmp;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF knobDst = new RectF();
@@ -1880,6 +1927,14 @@ final class CameraScreen extends LinearLayout {
 
         void setOnValueChangeListener(Consumer<Float> listener) {
             this.listener = listener;
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w, h, oldW, oldH);
+            if (!wbGradient) return;
+            float right = knobBmp == null ? 0 : dp(4) + Math.min(dp(38), h - dp(4));
+            temperatureScale = new LinearGradient(right + dp(10), 0, w - dp(10), 0,
+                    new int[]{0xff74a9ff, 0xfff4f1ea, 0xffffb14a}, null, Shader.TileMode.CLAMP);
         }
 
         void setValue(float v) {
@@ -1953,8 +2008,7 @@ final class CameraScreen extends LinearLayout {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(dp(4));
                 paint.setStrokeCap(Paint.Cap.ROUND);
-                paint.setShader(new LinearGradient(scaleLeft, 0, scaleRight, 0,
-                        new int[]{0xff74a9ff, 0xfff4f1ea, 0xffffb14a}, null, Shader.TileMode.CLAMP));
+                paint.setShader(temperatureScale);
                 canvas.drawArc(arcBounds, 250f, 40f, false, paint);
                 paint.setShader(null);
             }
@@ -2046,7 +2100,14 @@ final class CameraScreen extends LinearLayout {
         }
 
         void setShowGrid(boolean show) { this.showGrid = show; invalidate(); }
-        void setShowHistogram(boolean show) { this.showHistogram = show; invalidate(); }
+        void setShowHistogram(boolean show) {
+            showHistogram = show;
+            // Keep the reference and its exit action clear of the 74 dp plot.
+            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) seriesBar.getLayoutParams();
+            params.rightMargin = dp(show ? 94 : 10);
+            seriesBar.requestLayout();
+            invalidate();
+        }
 
         void setHistogram(float[] bins, float clip) {
             if (bins != null && bins.length == histBins.length) {

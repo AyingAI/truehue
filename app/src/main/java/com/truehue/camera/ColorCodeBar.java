@@ -18,6 +18,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.function.IntConsumer;
+
 /** The readout replaces the zoom controls only while picking. No per-frame layout changes. */
 final class ColorCodeBar extends View {
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -27,6 +29,7 @@ final class ColorCodeBar extends View {
     private ScenePalette.Point pendingPoint, drawnPoint;
     private String code, drawnCode;
     private boolean holding;
+    private Runnable firstReading;
     private final Runnable clearStale = () -> {
         if (!isEnabled()) reset();
     };
@@ -53,6 +56,10 @@ final class ColorCodeBar extends View {
         setEnabled(false);
         setContentDescription("等待取景颜色");
         invalidate();
+    }
+
+    void onFirstReading(Runnable action) {
+        firstReading = action;
     }
 
     // Do not copy the last material while the new point is in flight.
@@ -107,6 +114,10 @@ final class ColorCodeBar extends View {
             drawnPoint = pendingPoint;
             drawnColor = displayed;
             drawnCode = code;
+            if (firstReading != null && drawnCode != null && isShown()) {
+                post(firstReading);
+                firstReading = null;
+            }
         }
         float scale = Math.min(1.45f, Math.min(sp / dp, getWidth() / (dp * 215)));
         float unit = dp * scale;
@@ -140,7 +151,7 @@ final class ColorCodeBar extends View {
         ink.setTypeface(Typeface.DEFAULT);
         ink.setColor(0xffb8b8ba);
         ink.setTextSize(11 * unit);
-        c.drawText("sRGB  ·  滑动拾色，点色号复制", cx, cy + 24 * unit, ink);
+        c.drawText("sRGB  ·  滑动取色，点色号复制", cx, cy + 24 * unit, ink);
     }
 
     static void copy(View from, String text) {
@@ -192,7 +203,8 @@ final class ColorCodeBar extends View {
     }
 
     /** One-tap targets remain usable even when the print itself is scaled to fit. */
-    static void bindSwatches(CameraScreen ui, LinearLayout strip, TrueHuePrintCard.Samples palette) {
+    static void bindSwatches(CameraScreen ui, LinearLayout strip, TrueHuePrintCard.Samples palette,
+                             IntConsumer selectReference) {
         strip.removeAllViews();
         int available = strip.getWidth() > 0 ? strip.getWidth() : Math.min(ui.getWidth(), ui.dp(560)) - ui.dp(36);
         Paint measure = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -218,8 +230,13 @@ final class ColorCodeBar extends View {
             tile.setCompoundDrawablePadding(ui.dp(stack ? 16 : 5));
             tile.setBackground(ui.ripple(7));
             tile.setFocusable(true);
-            tile.setContentDescription((picked ? "拾取的颜色，" : "") + "复制色号 " + code);
-            tile.setOnClickListener(v -> copy(v, code));
+            if (selectReference == null) {
+                tile.setContentDescription((picked ? "拾取的颜色，" : "") + "复制色号 " + code);
+                tile.setOnClickListener(v -> copy(v, code));
+            } else {
+                tile.setContentDescription("以此色连拍 " + code);
+                tile.setOnClickListener(v -> selectReference.accept(color));
+            }
             strip.addView(tile, stack ? new LinearLayout.LayoutParams(-1, -2)
                     : new LinearLayout.LayoutParams(0, -2, 1));
         }

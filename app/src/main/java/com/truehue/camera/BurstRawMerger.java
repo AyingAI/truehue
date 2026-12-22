@@ -43,6 +43,9 @@ final class BurstRawMerger {
     private int[] accum;
     private short[] weightSum;
     private int frameCount;
+    boolean useNative = RawKernels.AVAILABLE;
+    boolean usedNative;
+    private final float[] pairVariance = new float[1 << 16];
 
     BurstRawMerger(int width, int height, int[] channel, float[] black, float white,
                    float noiseSlope, float noiseOffset) {
@@ -58,6 +61,8 @@ final class BurstRawMerger {
         this.range = Math.max(1f, white - blackMean);
         this.noiseSlope = noiseSlope > 0 ? noiseSlope : 0.0004f;
         this.noiseOffset = noiseOffset > 0 ? noiseOffset : 2e-6f;
+        // Identical shot/read noise model for every occurrence of a given sensor code.
+        for (int dn = 0; dn < pairVariance.length; dn++) pairVariance[dn] = pairNoiseVar(dn);
         this.w4 = width / 4;
         this.h4 = height / 4;
         this.w8 = w4 / 2;
@@ -75,11 +80,15 @@ final class BurstRawMerger {
     }
 
     void setReference(short[] bayer) {
+        setReference(bayer, measureSharpness(bayer, width, height, channel));
+    }
+
+    void setReference(short[] bayer, float sharpness) {
         if (bayer.length != width * height) throw new IllegalArgumentException("RAW 帧尺寸不匹配");
         this.ref = bayer;
         this.refGreen4 = buildGreen4(bayer);
         this.refGreen8 = buildGreen8(refGreen4);
-        this.refSharpness = measureSharpness(bayer, width, height, channel);
+        this.refSharpness = sharpness;
         int n = bayer.length;
         this.accum = new int[n];
         this.weightSum = new short[n];
@@ -91,12 +100,15 @@ final class BurstRawMerger {
     }
 
     void mergeFrame(short[] alt, ExecutorService pool) {
+        mergeFrame(alt, pool, measureSharpness(alt, width, height, channel));
+    }
+
+    void mergeFrame(short[] alt, ExecutorService pool, float altSharpness) {
         if (ref == null) {
-            setReference(alt);
+            setReference(alt, altSharpness);
             return;
         }
         if (alt.length != width * height) return;
-        float altSharpness = measureSharpness(alt, width, height, channel);
         if (refSharpness > 1e-5f && altSharpness < 0.72f * refSharpness) {
             return;
         }
@@ -104,7 +116,7 @@ final class BurstRawMerger {
         float[] altGreen8 = buildGreen8(altGreen4);
 
         // 1. Coarse global shift on 8x green pyramid (+/-20 steps = +/-160 full-res px).
-        int[] global8 = searchGlobal8(altGreen8);
+        int[] global8 = searchGlobal8(altGreen8, pool);
         int gx4 = global8[0] * 2;
         int gy4 = global8[1] * 2;
 
@@ -115,6 +127,13 @@ final class BurstRawMerger {
         int[] shiftY = new int[tileCols * tileRows];
 
         runRows(pool, tileRows, ty -> {
+            int green = (channel[0] == 1 || channel[0] == 2) ? 0 : 1;
+            if (useNative && RawKernels.AVAILABLE && TILE_4X == 32
+                    && RawKernels.align(refGreen4, altGreen4, ref, alt, width, height,
+                            green, ty, gx4, gy4, shiftX, shiftY)) {
+                if (ty == 0) usedNative = true;
+                return;
+            }
             int y4Start = ty * TILE_4X;
             int y4End = Math.min(h4, y4Start + TILE_4X);
             for (int tx = 0; tx < tileCols; tx++) {
@@ -157,7 +176,7 @@ final class BurstRawMerger {
                         int av = alt[aRow + x] & 0xffff;
                         float d = av - rv;
                         sqSum += d * d;
-                        varSum += pairNoiseVar(rv);
+                        varSum += pairVariance[rv];
                         count++;
                     }
                 }
@@ -173,7 +192,7 @@ final class BurstRawMerger {
                         int rv = ref[idx] & 0xffff;
                         int av = alt[aRow + x] & 0xffff;
                         float d = av - rv;
-                        float pVar = pairNoiseVar(rv);
+                        float pVar = pairVariance[rv];
                         float pixelRatio = (d * d) / (pVar * 6.5f);
                         float score = Math.max(blockRatio, pixelRatio);
                         if (score <= 4.0f) {
@@ -190,18 +209,26 @@ final class BurstRawMerger {
         frameCount++;
     }
 
-    Result finish() {
+    Result finish() { return finish(null); }
+
+    Result finish(ExecutorService pool) {
         if (ref == null) throw new IllegalStateException("未设置参考帧");
         int n = width * height;
         short[] out = new short[n];
         float scale = Math.min(4f, 65535f / white);
+        long[] rowWeights = new long[height];
+        runRows(pool, height, y -> {
+            long sum = 0;
+            for (int i = y * width, end = i + width; i < end; i++) {
+                int w = weightSum[i] & 0xffff;
+                sum += w;
+                int scaled = Math.round(scale * accum[i] / w);
+                out[i] = (short) Math.max(0, Math.min(65535, scaled));
+            }
+            rowWeights[y] = sum;
+        });
         long totalWeights = 0;
-        for (int i = 0; i < n; i++) {
-            int w = weightSum[i] & 0xffff;
-            totalWeights += w;
-            int scaled = Math.round(scale * accum[i] / w);
-            out[i] = (short) Math.max(0, Math.min(65535, scaled));
-        }
+        for (long sum : rowWeights) totalWeights += sum;
         float[] black12 = {black[0] * scale, black[1] * scale, black[2] * scale, black[3] * scale};
         float effectiveFrames = Math.max(1f, (float) ((double) totalWeights / ((double) n * WEIGHT_UNIT)));
         return new Result(ShortBuffer.wrap(out), black12, white * scale, effectiveFrames, frameCount);
@@ -260,29 +287,21 @@ final class BurstRawMerger {
 
     private float[] buildGreen4(short[] bayer) {
         float[] out = new float[w4 * h4];
-        boolean g00 = channel[0] == 1 || channel[0] == 2;
-        boolean g01 = channel[1] == 1 || channel[1] == 2;
-        boolean g10 = channel[2] == 1 || channel[2] == 2;
-        boolean g11 = channel[3] == 1 || channel[3] == 2;
-        for (int y4 = 0; y4 < h4; y4++) {
-            int y = y4 * 4;
-            for (int x4 = 0; x4 < w4; x4++) {
-                int x = x4 * 4;
-                float sum = 0;
-                int cnt = 0;
-                for (int dy = 0; dy < 4; dy++) {
-                    int row = (y + dy) * width + x;
-                    boolean evenY = (dy & 1) == 0;
-                    boolean gEven = evenY ? g00 : g10;
-                    boolean gOdd = evenY ? g01 : g11;
-                    for (int dx = 0; dx < 4; dx++) {
-                        if ((dx & 1) == 0 ? gEven : gOdd) {
-                            sum += bayer[row + dx] & 0xffff;
-                            cnt++;
-                        }
-                    }
-                }
-                out[y4 * w4 + x4] = sum / Math.max(1, cnt);
+        // Each Bayer row has one green per pair. The eight unsigned samples
+        // sum exactly in an int, including full-range 16-bit sensor values.
+        int green = (channel[0] == 1 || channel[0] == 2) ? 0 : 1;
+        int oddOffset = width + 1 - 2 * green;
+        for (int y = 0; y < h4; y++) {
+            int i = y * 4 * width + green;
+            for (int x = 0; x < w4; x++, i += 4) {
+                int j = i + oddOffset;
+                int k = i + 2 * width;
+                int l = j + 2 * width;
+                int sum = (bayer[i] & 0xffff) + (bayer[i + 2] & 0xffff)
+                        + (bayer[j] & 0xffff) + (bayer[j + 2] & 0xffff)
+                        + (bayer[k] & 0xffff) + (bayer[k + 2] & 0xffff)
+                        + (bayer[l] & 0xffff) + (bayer[l + 2] & 0xffff);
+                out[y * w4 + x] = sum * 0.125f;
             }
         }
         return out;
@@ -302,32 +321,29 @@ final class BurstRawMerger {
         return out;
     }
 
-    private int[] searchGlobal8(float[] alt8) {
+    private int[] searchGlobal8(float[] alt8, ExecutorService pool) {
         if (w8 < 16 || h8 < 16) return new int[]{0, 0};
         int marginX = Math.max(4, w8 / 5), marginY = Math.max(4, h8 / 5);
         int maxShift = Math.min(20, Math.min(marginX, marginY) - 1);
-        int bestDx = 0, bestDy = 0;
-        double bestCost = Double.MAX_VALUE;
-        for (int dy = -maxShift; dy <= maxShift; dy++) {
+        int side = 2 * maxShift + 1;
+        double[] costs = new double[side * side];
+        runRows(pool, side, row -> {
+            int dy = row - maxShift;
             for (int dx = -maxShift; dx <= maxShift; dx++) {
                 double sad = 0;
-                int cnt = 0;
                 for (int y = marginY; y < h8 - marginY; y += 2) {
                     int rRow = y * w8;
                     int aRow = (y + dy) * w8 + dx;
-                    for (int x = marginX; x < w8 - marginX; x += 2) {
+                    for (int x = marginX; x < w8 - marginX; x += 2)
                         sad += Math.abs(refGreen8[rRow + x] - alt8[aRow + x]);
-                        cnt++;
-                    }
                 }
-                if (cnt > 0 && sad < bestCost) {
-                    bestCost = sad;
-                    bestDx = dx;
-                    bestDy = dy;
-                }
+                costs[row * side + dx + maxShift] = sad;
             }
-        }
-        return new int[]{bestDx, bestDy};
+        });
+        // Reduce in the original dy/dx order, including ties on flat scenes.
+        int best = 0;
+        for (int i = 1; i < costs.length; i++) if (costs[i] < costs[best]) best = i;
+        return new int[]{best % side - maxShift, best / side - maxShift};
     }
 
     private int[] searchTile4(float[] alt4, int x0, int y0, int x1, int y1, int gx4, int gy4) {
@@ -335,30 +351,26 @@ final class BurstRawMerger {
         double bestCost = Double.MAX_VALUE;
         int radius = 5;
         for (int dy = gy4 - radius; dy <= gy4 + radius; dy++) {
-            for (int dx = gx4 - radius; dx <= gx4 + radius; dx++) {
-                double sad = 0;
-                int cnt = 0;
-                int ys = Math.max(0, Math.max(y0, -dy));
-                int ye = Math.min(y1, h4 - dy);
-                int xs = Math.max(0, Math.max(x0, -dx));
-                int xe = Math.min(x1, w4 - dx);
+            candidate: for (int dx = gx4 - radius; dx <= gx4 + radius; dx++) {
+                int ys = Math.max(y0, -dy), ye = Math.min(y1, h4 - dy);
+                int xs = Math.max(x0, -dx), xe = Math.min(x1, w4 - dx);
+                if (ye <= ys || xe <= xs) continue;
+                int cnt = (ye - ys) * (xe - xs);
+                if (cnt < 16) continue;
+                double sad = 0, limit = bestCost * cnt;
                 for (int y = ys; y < ye; y++) {
                     int rRow = y * w4;
                     int aRow = (y + dy) * w4 + dx;
-                    for (int x = xs; x < xe; x++) {
+                    for (int x = xs; x < xe; x++)
                         sad += Math.abs(refGreen4[rRow + x] - alt4[aRow + x]);
-                        cnt++;
-                    }
+                    // Remaining residuals and regularization are non-negative.
+                    if (sad > limit) continue candidate;
                 }
-                if (cnt >= 16) {
-                    double mean = sad / cnt;
-                    // Small regularization bias toward global shift for flat/low-contrast tiles.
-                    double reg = 0.08 * (Math.abs(dx - gx4) + Math.abs(dy - gy4));
-                    if (mean + reg < bestCost) {
-                        bestCost = mean + reg;
-                        bestDx = dx;
-                        bestDy = dy;
-                    }
+                double cost = sad / cnt + 0.08 * (Math.abs(dx - gx4) + Math.abs(dy - gy4));
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestDx = dx;
+                    bestDy = dy;
                 }
             }
         }
@@ -373,30 +385,28 @@ final class BurstRawMerger {
         double bestCost = Double.MAX_VALUE;
         for (int qy = -2; qy <= 2; qy++) {
             int dy = baseDy + qy * 2;
-            for (int qx = -2; qx <= 2; qx++) {
+            candidate: for (int qx = -2; qx <= 2; qx++) {
                 int dx = baseDx + qx * 2;
-                int ys = Math.max(0, Math.max(y0, -dy));
-                int ye = Math.min(y1, height - dy);
-                int xs = Math.max(gCol, Math.max(x0 + gCol, -dx + gCol));
-                int xe = Math.min(x1, width - dx);
-                double sad = 0;
-                int cnt = 0;
+                int ys = Math.max(y0, -dy), ye = Math.min(y1, height - dy);
+                int xs = Math.max(x0, -dx) + gCol, xe = Math.min(x1, width - dx);
+                if (ye <= ys || xe <= xs) continue;
+                int cnt = ((ye - ys + 1) / 2) * ((xe - xs + 1) / 2);
+                if (cnt < 16) continue;
+                // At most 64 x 64 unsigned 16-bit residuals per tile fit in an int.
+                int sad = 0;
+                double limit = bestCost * cnt;
                 for (int y = ys; y < ye; y += 2) {
                     int rRow = y * width;
                     int aRow = (y + dy) * width + dx;
-                    for (int x = xs; x < xe; x += 2) {
+                    for (int x = xs; x < xe; x += 2)
                         sad += Math.abs((ref[rRow + x] & 0xffff) - (alt[aRow + x] & 0xffff));
-                        cnt++;
-                    }
+                    if (sad > limit) continue candidate;
                 }
-                if (cnt >= 16) {
-                    double mean = sad / cnt;
-                    double reg = 0.1 * (Math.abs(qx) + Math.abs(qy));
-                    if (mean + reg < bestCost) {
-                        bestCost = mean + reg;
-                        bestDx = dx;
-                        bestDy = dy;
-                    }
+                double cost = (double) sad / cnt + 0.1 * (Math.abs(qx) + Math.abs(qy));
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestDx = dx;
+                    bestDy = dy;
                 }
             }
         }

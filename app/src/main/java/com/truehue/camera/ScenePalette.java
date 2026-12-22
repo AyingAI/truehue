@@ -165,6 +165,24 @@ final class ScenePalette {
         return index;
     }
 
+    // Match on the same unmodified sRGB samples used for the swatches. A
+    // single hot pixel must not light the indicator. Zero means unavailable,
+    // while an opaque black target is valid.
+    static int match(int[] pixels, int reference, int minSamples) {
+        if (reference == 0 || minSamples <= 0) return 0;
+        int nearest = 0, best = Integer.MAX_VALUE, count = 0;
+        for (int pixel : pixels) {
+            int d = distance(pixel, reference);
+            if (d > 48 * 48) continue;
+            count++;
+            if (d < best) {
+                best = d;
+                nearest = pixel;
+            }
+        }
+        return count >= minSamples ? nearest : 0;
+    }
+
     private static int luma(int c) {
         return 54 * ((c >> 16) & 255) + 183 * ((c >> 8) & 255) + 19 * (c & 255);
     }

@@ -5,7 +5,8 @@ import bpy
 import bmesh
 from mathutils import Vector, Euler
 
-OUT_DIR = os.path.abspath("app/src/main/res/drawable-nodpi")
+# Intermediate PNGs are for review. Only selected WebP assets belong in res/.
+OUT_DIR = os.path.abspath("app/build/studio-renders")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 

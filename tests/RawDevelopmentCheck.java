@@ -285,6 +285,12 @@ public final class RawDevelopmentCheck {
             else merger.mergeFrame(frame, BayerPipeline.POOL);
         }
         BurstRawMerger.Result merged = merger.finish();
+        BurstRawMerger.Result parallel = merger.finish(BayerPipeline.POOL);
+        if (!merged.bayer12.equals(parallel.bayer12) || merged.effectiveFrames != parallel.effectiveFrames
+                || merged.frameCount != parallel.frameCount || merged.white12 != parallel.white12
+                || !Arrays.equals(merged.black12, parallel.black12)) {
+            throw new AssertionError("Parallel fusion changed sensor values or noise weights");
+        }
         if (merged.frameCount != 4 || merged.effectiveFrames < 2.2f) {
             throw new AssertionError("Burst effective frames too low: " + merged.effectiveFrames);
         }

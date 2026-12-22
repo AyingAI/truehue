@@ -119,9 +119,19 @@ public final class CameraInput {
     }
 
     public void close() {
+        close(null);
+    }
+
+    // The preview input must stay valid while Camera2 drains the outgoing
+    // device. Continue on the UI thread only after the worker has closed it.
+    void close(Runnable afterRelease) {
         Run previous = current;
         current = null;
-        if (previous != null) WORKER.post(previous::release);
+        if (previous == null && afterRelease == null) return;
+        WORKER.post(() -> {
+            if (previous != null) previous.release();
+            if (afterRelease != null) main.post(afterRelease);
+        });
     }
 
     public void capture(int deviceRotation, PhotoCallback callback) {
@@ -523,7 +533,7 @@ public final class CameraInput {
                 new CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureCompleted(CameraCaptureSession s,
                                                      CaptureRequest r, TotalCaptureResult result) {
-                if (!active()) return;
+                if (!active() || s != session) return;
                 long now = SystemClock.uptimeMillis();
                 if (now - lastTelemetryMs < 350) return;
                 lastTelemetryMs = now;

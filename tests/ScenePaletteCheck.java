@@ -43,6 +43,20 @@ public final class ScenePaletteCheck {
         int[] swatches = {0xff092330, 0xff366b72, 0xff96ad78, 0xffed751d, 0xffefe7d8};
         int[] image = new int[768];
         Arrays.fill(image, 0xffa0a0a0);
+        check(ScenePalette.match(image, 0, 3) == 0, "no reference");
+        int target = 0xffed751d;
+        check(ScenePalette.match(image, target, 3) == 0, "neutral scene falsely matched");
+        image[2] = target;
+        check(ScenePalette.match(image, target, 3) == 0, "a single hot pixel triggered the badge");
+        image[2] = image[18] = 0xffe8731b;
+        image[24] = 0xffed751e;
+        int[] unchanged = image.clone();
+        check(ScenePalette.match(image, target, 3) == image[24], "invented match or picked wrong pixel");
+        check(Arrays.equals(unchanged, image), "reference changed real scene pixels");
+        check(ScenePalette.match(image, 0xff0067ff, 3) == 0, "colour leaked between two series");
+        Arrays.fill(image, 0xff000000);
+        check(ScenePalette.match(image, 0xff000000, 3) == 0xff000000, "black reference disappeared");
+        Arrays.fill(image, 0xffa0a0a0);
         int[] solid = ScenePalette.extract(image);
         for (int p : solid) check(p == image[0], "neutral scene was tinted");
         for (int i = 0; i < image.length; i++) image[i] = swatches[i % 5];
@@ -57,6 +71,6 @@ public final class ScenePaletteCheck {
             Arrays.sort(image);
             for (int p : result) check(Arrays.binarySearch(image, p) >= 0, "invented colour");
         }
-        System.out.println("PASS: colour fidelity, picking, angle mapping, persistence and stability");
+        System.out.println("PASS: colour fidelity, reference matching, picking, angle mapping, persistence and stability");
     }
 }

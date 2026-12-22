@@ -29,15 +29,32 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+
 /** Sculpted darkroom sheets, grouped cards, and 3D-perspective pinch-zoom viewer. */
 final class CameraPanels {
     private CameraPanels() {}
 
     static Dialog sheet(CameraScreen ui, String title, View body) {
-        return sheet(ui, title, body, null);
+        return buildSheet(ui, title, body, null);
     }
 
     static Dialog sheet(CameraScreen ui, String title, View body, String closeLabel) {
+        return buildSheet(ui, title, body, (content, dialog) -> {
+            LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-1, -2);
+            footer.topMargin = ui.dp(12);
+            content.addView(button(ui, closeLabel, true, v -> dialog.dismiss()), footer);
+        });
+    }
+
+    static Dialog settingsSheet(CameraScreen ui, View body, Consumer<Dialog> onSave) {
+        return buildSheet(ui, "拍摄设置", body, (content, dialog) ->
+                sheetActions(ui, content, dialog, "取消", "完成", v -> onSave.accept(dialog)));
+    }
+
+    private static Dialog buildSheet(CameraScreen ui, String title, View body,
+                                     BiConsumer<LinearLayout, Dialog> addFooter) {
         Context context = ui.getContext();
         Dialog dialog = new Dialog(context);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -72,11 +89,7 @@ final class CameraPanels {
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(scrollContent);
         content.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
-        if (closeLabel != null) {
-            LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-1, -2);
-            footer.topMargin = ui.dp(12);
-            content.addView(button(ui, closeLabel, true, v -> dialog.dismiss()), footer);
-        }
+        if (addFooter != null) addFooter.accept(content, dialog);
         dialog.setContentView(content);
         Window window = dialog.getWindow();
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));

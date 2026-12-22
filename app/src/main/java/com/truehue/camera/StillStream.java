@@ -44,8 +44,10 @@ final class StillStream {
     }
 
     interface BurstCallback {
+        boolean compactWhileQueued();
         void onProgress(int framesReceived, int totalFrames);
         void onFirstFrameForDng(Image image, CameraCharacteristics info, TotalCaptureResult result, int degrees) throws Exception;
+        void onBurstCaptured(int copied, long firstSensorNs, long storedBytes);
         void onBurstReady(BurstRawMerger.Result merged, int[] channel, int width, int height,
                           CameraCharacteristics info, TotalCaptureResult referenceResult, int degrees,
                           float fallbackGuardEv) throws Exception;
@@ -325,11 +327,7 @@ final class StillStream {
                 Log.e("TrueHue.Camera", "Cannot develop the captured photo", e);
                 main.post(() -> shot.callback.onFailure("生成照片失败，请重试。"));
             } finally {
-                worker.post(() -> {
-                    processing = false;
-                    if (closed) reader.close();
-                    resumeWaiting();
-                });
+                worker.post(this::releaseReader);
             }
         });
     }
@@ -346,7 +344,19 @@ final class StillStream {
         if (activeBurst != burst) return;
         activeBurst = null;
         burst.cleanup();
-        main.post(() -> burst.callback.onFailure(message));
+        // A partially received burst may still own Images on the extractor.
+        if (processing) EXTRACT.execute(() -> {
+            burst.frames.clear();
+            worker.post(this::releaseReader);
+            main.post(() -> burst.callback.onFailure(message));
+        });
+        else main.post(() -> burst.callback.onFailure(message));
+    }
+
+    private void releaseReader() {
+        processing = false;
+        if (closed) reader.close();
+        resumeWaiting();
     }
 
     private void resumeWaiting() {
@@ -365,6 +375,42 @@ final class StillStream {
         if (!processing) reader.close();
     }
 
+    private static final class BurstFrame {
+        private short[] storage;
+        private float sharpness = Float.NaN;
+        final RawRenderer.RawGeometry geometry;
+        final TotalCaptureResult result;
+
+        BurstFrame(short[] pixels, RawRenderer.RawGeometry geometry, TotalCaptureResult result) {
+            this.storage = pixels;
+            this.geometry = geometry;
+            this.result = result;
+        }
+
+        boolean matches(BurstFrame other) {
+            return geometry.crop.width() == other.geometry.crop.width()
+                    && geometry.crop.height() == other.geometry.crop.height();
+        }
+
+        short[] pixels() {
+            int size = geometry.crop.width() * geometry.crop.height();
+            if (storage.length != size) {
+                short[] raw = new short[size];
+                if (!RawKernels.unpack(storage, raw)) throw new IllegalStateException("RAW 长度异常");
+                storage = raw;
+            }
+            return storage;
+        }
+
+        float sharpness() {
+            if (Float.isNaN(sharpness)) {
+                sharpness = BurstRawMerger.measureSharpness(pixels(), geometry.crop.width(),
+                        geometry.crop.height(), geometry.channel);
+            }
+            return sharpness;
+        }
+    }
+
     private final class Burst {
         final int targetCount, degrees;
         final boolean keepDng;
@@ -374,15 +420,11 @@ final class StillStream {
         final Map<Long, Long> aliasToKey = new LinkedHashMap<>();
         final Map<Long, Image> images = new LinkedHashMap<>();
         int matched, completedOrFailed;
-        boolean sequenceDone, finalizing, failedOnDev;
-        BurstRawMerger merger;
-        RawRenderer.RawGeometry geo;
-        TotalCaptureResult refResult;
-        short[] firstPixels;
-        float firstSharpness;
-        TotalCaptureResult firstResult;
-        RawRenderer.RawGeometry firstGeo;
-        float[] firstNoise;
+        boolean sequenceDone, finalizing;
+        // EXTRACT owns the list until the final barrier hands it to DEVELOPMENT.
+        final List<BurstFrame> frames = new ArrayList<>(4);
+        boolean extractionFailed;
+        long firstSensorNs;
         final Runnable overallTimeout = () -> {
             if (activeBurst != this) return;
             if (matched > 0) finalizeBurst();
@@ -442,84 +484,24 @@ final class StillStream {
                 worker.postDelayed(graceTimeout, 1800);
                 processing = true;
             }
-            DEVELOPMENT.execute(() -> {
+            EXTRACT.execute(() -> {
                 try (Image frame = image) {
-                    if (failedOnDev) return;
+                    if (extractionFailed) return;
+                    RawRenderer.RawGeometry geo = RawRenderer.inspectRaw(frame, info, phys);
+                    ShortBuffer buf = frame.getPlanes()[0].getBuffer().slice()
+                            .order(ByteOrder.nativeOrder()).asShortBuffer();
+                    short[] pixels = BurstRawMerger.extractActive(buf, geo.stride, geo.crop.left,
+                            geo.crop.top, geo.crop.width(), geo.crop.height());
                     if (countNow == 1) {
-                        firstGeo = RawRenderer.inspectRaw(frame, info, phys);
-                        firstResult = phys;
-                        if (keepDng) {
-                            callback.onFirstFrameForDng(frame, info, phys, degrees);
-                        }
-                        firstNoise = RawRenderer.readNoiseProfile(phys);
-                        ShortBuffer buf = frame.getPlanes()[0].getBuffer().slice()
-                                .order(ByteOrder.nativeOrder()).asShortBuffer();
-                        firstPixels = BurstRawMerger.extractActive(buf, firstGeo.stride,
-                                firstGeo.crop.left, firstGeo.crop.top,
-                                firstGeo.crop.width(), firstGeo.crop.height());
-                        firstSharpness = BurstRawMerger.measureSharpness(firstPixels,
-                                firstGeo.crop.width(), firstGeo.crop.height(), firstGeo.channel);
-                    } else if (merger == null && firstPixels != null && firstGeo != null) {
-                        RawRenderer.RawGeometry g2 = RawRenderer.inspectRaw(frame, info, phys);
-                        if (g2.crop.width() == firstGeo.crop.width()
-                                && g2.crop.height() == firstGeo.crop.height()) {
-                            ShortBuffer buf = frame.getPlanes()[0].getBuffer().slice()
-                                    .order(ByteOrder.nativeOrder()).asShortBuffer();
-                            short[] secondPixels = BurstRawMerger.extractActive(buf, g2.stride,
-                                    g2.crop.left, g2.crop.top, g2.crop.width(), g2.crop.height());
-                            float secondSharpness = BurstRawMerger.measureSharpness(secondPixels,
-                                    g2.crop.width(), g2.crop.height(), g2.channel);
-                            if (secondSharpness > firstSharpness * 1.03f) {
-                                float[] noise2 = RawRenderer.readNoiseProfile(phys);
-                                geo = g2;
-                                refResult = phys;
-                                merger = new BurstRawMerger(g2.crop.width(), g2.crop.height(),
-                                        g2.channel, g2.black, g2.white, noise2[0], noise2[1]);
-                                merger.setReference(secondPixels);
-                                merger.mergeFrame(firstPixels, BayerPipeline.POOL);
-                                Log.i("TrueHue.Camera", String.format("Lucky Imaging: chose frame 2 (%.4f vs %.4f)",
-                                        secondSharpness, firstSharpness));
-                            } else {
-                                geo = firstGeo;
-                                refResult = firstResult;
-                                merger = new BurstRawMerger(firstGeo.crop.width(), firstGeo.crop.height(),
-                                        firstGeo.channel, firstGeo.black, firstGeo.white,
-                                        firstNoise[0], firstNoise[1]);
-                                merger.setReference(firstPixels);
-                                merger.mergeFrame(secondPixels, BayerPipeline.POOL);
-                            }
-                        } else {
-                            geo = firstGeo;
-                            refResult = firstResult;
-                            merger = new BurstRawMerger(firstGeo.crop.width(), firstGeo.crop.height(),
-                                    firstGeo.channel, firstGeo.black, firstGeo.white,
-                                    firstNoise[0], firstNoise[1]);
-                            merger.setReference(firstPixels);
-                        }
-                        firstPixels = null;
-                        firstResult = null;
-                        firstGeo = null;
-                        firstNoise = null;
-                    } else if (merger != null && geo != null) {
-                        RawRenderer.RawGeometry gAlt = RawRenderer.inspectRaw(frame, info, phys);
-                        if (gAlt.crop.width() == geo.crop.width() && gAlt.crop.height() == geo.crop.height()) {
-                            ShortBuffer buf = frame.getPlanes()[0].getBuffer().slice()
-                                    .order(ByteOrder.nativeOrder()).asShortBuffer();
-                            short[] alt = BurstRawMerger.extractActive(buf, gAlt.stride,
-                                    gAlt.crop.left, gAlt.crop.top, gAlt.crop.width(), gAlt.crop.height());
-                            merger.mergeFrame(alt, BayerPipeline.POOL);
-                        }
+                        firstSensorNs = frame.getTimestamp();
+                        if (keepDng) callback.onFirstFrameForDng(frame, info, phys, degrees);
                     }
+                    if (callback.compactWhileQueued()) pixels = RawKernels.compact(pixels);
+                    frames.add(new BurstFrame(pixels, geo, phys));
                 } catch (Exception | OutOfMemoryError e) {
-                    Log.e("TrueHue.Camera", "Burst frame processing error", e);
-                    if (countNow == 1) {
-                        failedOnDev = true;
-                        firstPixels = null;
-                        firstResult = null;
-                        firstGeo = null;
-                        firstNoise = null;
-                        main.post(() -> callback.onFailure("生成照片失败，请重试。"));
-                    }
+                    Log.e("TrueHue.Camera", "Cannot copy burst frame " + countNow, e);
+                    extractionFailed = true;
+                    frames.clear();
                 }
             });
             maybeFinalize();
@@ -539,41 +521,56 @@ final class StillStream {
             finalizing = true;
             activeBurst = null;
             cleanup();
-            DEVELOPMENT.execute(() -> {
-                try {
-                    if (!failedOnDev && merger == null && firstPixels != null && firstGeo != null && firstResult != null) {
-                        geo = firstGeo;
-                        refResult = firstResult;
-                        merger = new BurstRawMerger(firstGeo.crop.width(), firstGeo.crop.height(),
-                                firstGeo.channel, firstGeo.black, firstGeo.white, firstNoise[0], firstNoise[1]);
-                        merger.setReference(firstPixels);
-                    }
-                    firstPixels = null;
-                    firstResult = null;
-                    firstGeo = null;
-                    firstNoise = null;
-                    if (!failedOnDev && merger != null && geo != null && refResult != null) {
-                        BurstRawMerger.Result merged = merger.finish();
-                        merger = null;
-                        callback.onBurstReady(merged, geo.channel, geo.crop.width(), geo.crop.height(),
-                                info, refResult, degrees, fallbackGuardEv);
-                    }
-                } catch (Exception | OutOfMemoryError e) {
-                    Log.e("TrueHue.Camera", "Burst merge/develop failed", e);
+            // Every matched Image has been closed when this FIFO barrier runs. Return
+            // the reader before notifying the UI, regardless of any earlier development.
+            EXTRACT.execute(() -> {
+                worker.post(StillStream.this::releaseReader);
+                if (extractionFailed || frames.isEmpty()) {
                     main.post(() -> callback.onFailure("生成照片失败，请重试。"));
-                } finally {
-                    merger = null;
-                    firstPixels = null;
-                    firstResult = null;
-                    firstGeo = null;
-                    firstNoise = null;
-                    worker.post(() -> {
-                        processing = false;
-                        if (closed) reader.close();
-                        resumeWaiting();
-                    });
+                    return;
                 }
+                int copied = frames.size();
+                long bytes = 0;
+                for (BurstFrame frame : frames) bytes += (long) frame.storage.length * Short.BYTES;
+                long retained = bytes;
+                main.post(() -> callback.onBurstCaptured(copied, firstSensorNs, retained));
+                DEVELOPMENT.execute(this::develop);
             });
+        }
+
+        private void develop() {
+            try {
+                // Keep the existing sharpness threshold and first-frame DNG. Only the
+                // merged JPEG may select frame two as its rendering reference.
+                if (frames.size() > 1 && frames.get(0).matches(frames.get(1))
+                        && frames.get(1).sharpness() > frames.get(0).sharpness() * 1.03f) {
+                    java.util.Collections.swap(frames, 0, 1);
+                }
+                RawRenderer.RawGeometry geo = frames.get(0).geometry;
+                TotalCaptureResult result = frames.get(0).result;
+                BurstRawMerger.Result merged = mergeFrames();
+                frames.clear();
+                callback.onBurstReady(merged, geo.channel, geo.crop.width(), geo.crop.height(),
+                        info, result, degrees, fallbackGuardEv);
+            } catch (Exception | OutOfMemoryError e) {
+                frames.clear();
+                Log.e("TrueHue.Camera", "Burst merge/develop failed", e);
+                main.post(() -> callback.onFailure("生成照片失败，请重试。"));
+            }
+        }
+
+        private BurstRawMerger.Result mergeFrames() {
+            BurstFrame reference = frames.get(0);
+            RawRenderer.RawGeometry geo = reference.geometry;
+            float[] noise = RawRenderer.readNoiseProfile(reference.result);
+            BurstRawMerger merger = new BurstRawMerger(geo.crop.width(), geo.crop.height(),
+                    geo.channel, geo.black, geo.white, noise[0], noise[1]);
+            merger.setReference(reference.pixels(), reference.sharpness());
+            for (int i = 1; i < frames.size(); i++) {
+                BurstFrame next = frames.set(i, null);
+                if (next.matches(reference)) merger.mergeFrame(next.pixels(), BayerPipeline.POOL, next.sharpness());
+            }
+            return merger.finish(BayerPipeline.POOL);
         }
 
         void cleanup() {

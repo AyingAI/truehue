@@ -1,5 +1,6 @@
 # Android and Gradle outputs
 .gradle/
+**/.cxx/
 **/build/
 local.properties
 .idea/

@@ -247,6 +247,11 @@ final class RawRenderer {
 
             BayerPipeline.GainmapData gainmapData = image.render(rotation, pipeOpt,
                     (pixels, x, y, w, h) -> output.setPixels(pixels, 0, w, x, y, w, h));
+            if (pipeOpt.natural && image.width * image.height >= 4_000_000) {
+                android.util.Log.i("TrueHue", "RAW demosaicMs=" + pipeOpt.demosaicMs
+                        + " denoiseMs=" + pipeOpt.denoiseMs + " lightingMs=" + pipeOpt.lightingMs
+                        + " colorAndGainmapMs=" + pipeOpt.encodeMs + " nativeColor=" + pipeOpt.usedNative);
+            }
             if (useWideGamut) {
                 output.setColorSpace(ColorSpace.get(ColorSpace.Named.DISPLAY_P3));
             }

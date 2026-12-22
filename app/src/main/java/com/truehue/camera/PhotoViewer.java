@@ -10,8 +10,6 @@ import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorMatrix;
-import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.RectF;
@@ -28,7 +26,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.animation.LinearInterpolator;
-import android.view.animation.PathInterpolator;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
@@ -54,6 +51,7 @@ import java.util.concurrent.Executors;
 /** Warm darkroom light-table photo viewer with live developing ritual, filmstrip, and swatch print cards. */
 final class PhotoViewer {
     interface Host {
+        void onShootColor(int color);
         void onShare(Uri uri);
         void onOpenInGallery(Uri uri);
         void onLibraryChanged(Uri newestUri, long newestTakenAt);
@@ -110,6 +108,7 @@ final class PhotoViewer {
     private LinearLayout loadingOverlay;
     private DarkroomStageView darkroomStage;
     private SwatchBarView swatchBar;
+    private TextView shootAgain;
     private HorizontalScrollView filmstripScroll;
     private GridView gridView;
     private GridAdapter gridAdapter;
@@ -129,7 +128,6 @@ final class PhotoViewer {
     private long latestSavedTime = Long.MIN_VALUE;
     private Uri latestSavedUri;
     private Bitmap latentPreview;
-    private ValueAnimator bloomAnim;
     private boolean showingGrid;
     private boolean chromeVisible = true;
     private boolean userNavigated;
@@ -320,6 +318,12 @@ final class PhotoViewer {
         divider.setBackgroundColor(CameraScreen.LINE);
         bottomDock.addView(divider, new LinearLayout.LayoutParams(-1, Math.max(1, ui.dp(0.75f))));
 
+        LinearLayout swatchRow = new LinearLayout(activity);
+        swatchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(-2, -2);
+        swLp.gravity = Gravity.CENTER_HORIZONTAL;
+        swLp.topMargin = ui.dp(2);
+        bottomDock.addView(swatchRow, swLp);
         swatchBar = new SwatchBarView(activity);
         swatchBar.setVisibility(View.INVISIBLE);
         swatchBar.setContentDescription("查看色卡和色号");
@@ -327,10 +331,16 @@ final class PhotoViewer {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry != null) showPrintCardSheet(entry);
         });
-        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(ui.dp(192), ui.dp(48));
-        swLp.gravity = Gravity.CENTER_HORIZONTAL;
-        swLp.topMargin = ui.dp(2);
-        bottomDock.addView(swatchBar, swLp);
+        swatchRow.addView(swatchBar, new LinearLayout.LayoutParams(ui.dp(192), ui.dp(48), 1));
+        shootAgain = ui.label("再拍同色", 12, CameraScreen.ACCENT);
+        shootAgain.setGravity(Gravity.CENTER);
+        shootAgain.setMinHeight(ui.dp(48));
+        shootAgain.setPaddingRelative(ui.dp(12), 0, ui.dp(10), 0);
+        shootAgain.setCompoundDrawablePadding(ui.dp(6));
+        shootAgain.setBackground(ui.ripple(12));
+        shootAgain.setFocusable(true);
+        shootAgain.setVisibility(View.GONE);
+        swatchRow.addView(shootAgain, new LinearLayout.LayoutParams(-2, -2));
 
         exifView = ui.label("", 12, CameraScreen.MUTED);
         exifView.setFontFeatureSettings("tnum");
@@ -355,61 +365,54 @@ final class PhotoViewer {
         filmstripScroll.addView(filmstripRow, new FrameLayout.LayoutParams(-2, -2));
 
         LinearLayout actionRow = new LinearLayout(activity);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
         actionRow.setGravity(Gravity.CENTER);
-        actionRow.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(14));
+        actionRow.setBaselineAligned(false);
+        actionRow.setPaddingRelative(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(8));
         bottomDock.addView(actionRow, new LinearLayout.LayoutParams(-1, -2));
 
-        shareButton = iconActionButton(CameraScreen.Mark.SHARE, "分享", v -> {
+        shareButton = addAction(actionRow, R.drawable.ic_photo_share, "分享", "分享当前照片", v -> {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry != null) host.onShare(entry.uri);
         });
-        LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(-2, -2);
-        shareLp.setMarginEnd(ui.dp(6));
-        actionRow.addView(shareButton, shareLp);
-
-        printButton = iconActionButton(CameraScreen.Mark.GALLERY, "色卡", v -> {
+        printButton = addAction(actionRow, R.drawable.ic_photo_swatches, "色卡", "查看色卡和色号", v -> {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry != null) showPrintCardSheet(entry);
         });
-        printButton.setContentDescription("查看色卡和色号");
-        LinearLayout.LayoutParams printLp = new LinearLayout.LayoutParams(-2, -2);
-        printLp.setMarginEnd(ui.dp(6));
-        actionRow.addView(printButton, printLp);
-
-        deleteButton = iconActionButton(CameraScreen.Mark.DELETE, "删除", v -> {
-            PhotoStore.PhotoEntry entry = displayedEntry();
-            if (entry != null) confirmDelete(entry);
-        });
-        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(-2, -2);
-        delLp.setMarginEnd(ui.dp(6));
-        actionRow.addView(deleteButton, delLp);
-
-        openGalleryButton = CameraPanels.button(ui, "在相册中打开", false, v -> {
+        openGalleryButton = addAction(actionRow, R.drawable.ic_photo_gallery, "相册", "在相册中打开", v -> {
             PhotoStore.PhotoEntry entry = displayedEntry();
             if (entry == null) return;
             Uri target = entry.uri;
             dialog.dismiss();
             host.onOpenInGallery(target);
         });
-        openGalleryButton.setPaddingRelative(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
-        actionRow.addView(openGalleryButton, new LinearLayout.LayoutParams(-2, -2));
+        deleteButton = addAction(actionRow, R.drawable.ic_photo_delete, "删除", "删除当前照片", v -> {
+            PhotoStore.PhotoEntry entry = displayedEntry();
+            if (entry != null) confirmDelete(entry);
+        });
         setDisplayedUri(null);
     }
 
-    private TextView iconActionButton(int markKind, String title, View.OnClickListener click) {
-        // Keep accessible TextView button styling consistent with CameraPanels.button
-        TextView btn = ui.label(title, 13, CameraScreen.INK);
-        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        btn.setGravity(Gravity.CENTER);
-        btn.setPaddingRelative(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
-        btn.setMinHeight(ui.dp(48));
-        btn.setBackground(ui.rounded(CameraScreen.ELEVATED, 16, CameraScreen.LINE));
-        btn.setForeground(ui.ripple(16));
-        btn.setFocusable(true);
-        btn.setContentDescription(markKind == CameraScreen.Mark.DELETE ? "删除当前照片" : "分享当前照片");
-        btn.setOnClickListener(click);
-        return btn;
+    private TextView addAction(LinearLayout row, int icon, String label, String description,
+                               View.OnClickListener click) {
+        android.widget.Button button = new android.widget.Button(activity, null, 0);
+        button.setText(label);
+        button.setTextSize(12);
+        button.setTextColor(CameraScreen.INK);
+        button.setIncludeFontPadding(false);
+        button.setGravity(Gravity.CENTER);
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(0, icon, 0, 0);
+        button.setCompoundDrawablePadding(ui.dp(5));
+        button.setPaddingRelative(0, ui.dp(7), 0, ui.dp(7));
+        button.setMinHeight(ui.dp(56));
+        button.setBackground(ui.ripple(12));
+        button.setFocusable(true);
+        button.setContentDescription(description);
+        button.setTooltipText(description);
+        button.setOnClickListener(click);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+        if (row.getChildCount() > 0) params.setMarginStart(ui.dp(8));
+        row.addView(button, params);
+        return button;
     }
 
     private void buildGridLayer(FrameLayout root) {
@@ -513,10 +516,29 @@ final class PhotoViewer {
 
     private void setDisplayedUri(Uri uri) {
         displayedUri = uri;
+        shootAgain.setVisibility(View.GONE);
         for (TextView button : new TextView[]{shareButton, printButton, deleteButton, openGalleryButton}) {
             button.setEnabled(uri != null);
             button.setAlpha(uri != null ? 1f : 0.45f);
         }
+    }
+
+    private void showSwatches(Uri uri, TrueHuePrintCard.Samples samples) {
+        swatchBar.setSwatches(samples);
+        swatchBar.setVisibility(View.VISIBLE);
+        int reference = PhotoStore.reference(activity, uri);
+        if (reference == 0 && samples.selected < 0) return;
+        int color = reference != 0 ? reference : samples.colors[samples.selected];
+        android.graphics.drawable.GradientDrawable chip = ui.rounded(color, 5, 0x80ffffff);
+        chip.setBounds(0, 0, ui.dp(18), ui.dp(18));
+        shootAgain.setCompoundDrawablesRelative(chip, null, null, null);
+        shootAgain.setContentDescription((reference != 0 ? "沿用参照色 " : "沿用成片拾色 ") + ScenePalette.hex(color));
+        shootAgain.setOnClickListener(v -> {
+            if (!uri.equals(displayedUri) || dismissed || cardSheet != null) return;
+            dialog.dismiss();
+            host.onShootColor(color);
+        });
+        shootAgain.setVisibility(View.VISIBLE);
     }
 
     void onPhotoSaved(Uri uri, long takenAt, boolean morePending) {
@@ -707,12 +729,8 @@ final class PhotoViewer {
         hdrPill.setVisibility(View.GONE);
         exifView.setVisibility(View.INVISIBLE);
         TrueHuePrintCard.Samples cachedPalette = paletteCache.get(entry.uri);
-        if (cachedPalette != null) {
-            swatchBar.setSwatches(cachedPalette);
-            swatchBar.setVisibility(View.VISIBLE);
-        } else {
-            swatchBar.setVisibility(View.INVISIBLE);
-        }
+        if (cachedPalette != null && cached != null) showSwatches(entry.uri, cachedPalette);
+        else swatchBar.setVisibility(View.INVISIBLE);
         PhotoStore.PhotoMeta knownMeta = metaCache.get(entry.uri);
         if (knownMeta != null) applyMeta(knownMeta);
 
@@ -730,6 +748,7 @@ final class PhotoViewer {
                         loadingUri = null;
                         fullCache.put(entry.uri, loaded);
                         displayPhoto(entry.uri, loaded, slideDir);
+                        if (cachedPalette != null) showSwatches(entry.uri, cachedPalette);
                     });
                 } catch (IOException | RuntimeException ex) {
                     main.post(() -> {
@@ -753,8 +772,7 @@ final class PhotoViewer {
                         if (!showing(gen, entry.uri)) return;
                         colorSource.put(entry.uri, sw);
                         paletteCache.put(entry.uri, palette);
-                        swatchBar.setSwatches(palette);
-                        swatchBar.setVisibility(View.VISIBLE);
+                        showSwatches(entry.uri, palette);
                     });
                 } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
                     // The photo remains usable if sampling it failed.
@@ -785,10 +803,9 @@ final class PhotoViewer {
         photoView.setImageBitmap(image);
         photoView.playSlideIn(slideDir);
         setDisplayedUri(uri);
-        if (uri.equals(pendingRevealUri)) {
-            pendingRevealUri = null;
-            playDarkroomReveal();
-        }
+        // The processing animation ends here. Show the finished colours on
+        // the first frame, including when the user immediately swipes away.
+        if (uri.equals(pendingRevealUri)) pendingRevealUri = null;
     }
 
     private void preloadNeighbor(int index, int maxEdge, Context appCtx, int gen) {
@@ -980,7 +997,7 @@ final class PhotoViewer {
         LinearLayout card = CameraPanels.card(ui);
         body.addView(card, new LinearLayout.LayoutParams(-1, -2));
 
-        addSheetRow(card, "查看大图", v -> {
+        addSheetRow(card, R.drawable.ic_photo_expand, "查看大图", v -> {
             sheet.dismiss();
             int index = indexOfUri(entry.uri);
             if (index >= 0) {
@@ -990,23 +1007,23 @@ final class PhotoViewer {
             }
         });
         CameraPanels.divider(ui, card);
-        addSheetRow(card, "分享", v -> {
+        addSheetRow(card, R.drawable.ic_photo_share, "分享", v -> {
             sheet.dismiss();
             host.onShare(entry.uri);
         });
         CameraPanels.divider(ui, card);
-        addSheetRow(card, "查看色卡", v -> {
+        addSheetRow(card, R.drawable.ic_photo_swatches, "查看色卡", v -> {
             sheet.dismiss();
             showPrintCardSheet(entry);
         });
         CameraPanels.divider(ui, card);
-        addSheetRow(card, "在相册中打开", v -> {
+        addSheetRow(card, R.drawable.ic_photo_gallery, "在相册中打开", v -> {
             sheet.dismiss();
             dialog.dismiss();
             host.onOpenInGallery(entry.uri);
         });
         CameraPanels.divider(ui, card);
-        addSheetRow(card, "删除", v -> {
+        addSheetRow(card, R.drawable.ic_photo_delete, "删除", v -> {
             sheet.dismiss();
             confirmDelete(entry);
         });
@@ -1017,33 +1034,6 @@ final class PhotoViewer {
 
         sheet.show();
         CameraPanels.fitSheet(sheet, ui);
-    }
-
-    private void playDarkroomReveal() {
-        if (bloomAnim != null) bloomAnim.cancel();
-        if (!ValueAnimator.areAnimatorsEnabled()) {
-            photoView.setColorFilter(null);
-            return;
-        }
-        final ColorMatrix satMatrix = new ColorMatrix();
-        final ColorMatrix gainMatrix = new ColorMatrix();
-        bloomAnim = ValueAnimator.ofFloat(0f, 1f);
-        bloomAnim.setDuration(420);
-        bloomAnim.setInterpolator(new PathInterpolator(.16f, 1f, .3f, 1f));
-        bloomAnim.addUpdateListener(a -> {
-            float t = (float) a.getAnimatedValue();
-            satMatrix.setSaturation(0.22f + 0.78f * t);
-            float g = 0.86f + 0.14f * t;
-            gainMatrix.setScale(g, g, g, 1f);
-            satMatrix.postConcat(gainMatrix);
-            photoView.setColorFilter(new ColorMatrixColorFilter(satMatrix));
-        });
-        bloomAnim.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator animation) {
-                photoView.setColorFilter(null);
-            }
-        });
-        bloomAnim.start();
     }
 
     private void showPrintCardSheet(PhotoStore.PhotoEntry entry) {
@@ -1068,10 +1058,8 @@ final class PhotoViewer {
         pairLp.topMargin = ui.dp(10);
         body.addView(pair, pairLp);
         LinearLayout codeHeader = new LinearLayout(activity);
-        codeHeader.setGravity(Gravity.CENTER_VERTICAL);
-        body.addView(codeHeader, new LinearLayout.LayoutParams(-1, -2));
+        codeHeader.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         TextView statusNote = ui.label("正在提取成片色号…", 12, 0xffc2beb7);
-        codeHeader.addView(statusNote, new LinearLayout.LayoutParams(0, -2, 1));
         TextView copyAll = ui.label("复制全部", 13, CameraScreen.INK);
         copyAll.setGravity(Gravity.CENTER);
         copyAll.setPadding(ui.dp(10), 0, ui.dp(10), 0);
@@ -1081,10 +1069,49 @@ final class PhotoViewer {
         copyAll.setContentDescription("复制全部五个 HEX 色号，每行一个");
         copyAll.setVisibility(View.INVISIBLE);
         codeHeader.addView(copyAll, new LinearLayout.LayoutParams(-2, -2));
+        TextView chooseColor = ui.label("拍同色", 13, CameraScreen.ACCENT);
+        chooseColor.setGravity(Gravity.CENTER);
+        chooseColor.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        chooseColor.setMinHeight(ui.dp(48));
+        chooseColor.setBackground(ui.ripple(10));
+        chooseColor.setFocusable(true);
+        chooseColor.setVisibility(View.GONE);
+        codeHeader.addView(chooseColor, new LinearLayout.LayoutParams(-2, -2));
+        float labels = statusNote.getPaint().measureText("sRGB · 点色票复制 HEX")
+                + copyAll.getPaint().measureText("复制全部拍同色") + ui.dp(48);
+        if (labels > Math.min(ui.getWidth(), ui.dp(560)) - ui.dp(40)) {
+            statusNote.setPadding(0, ui.dp(12), 0, 0);
+            body.addView(statusNote, new LinearLayout.LayoutParams(-1, -2));
+        } else {
+            codeHeader.addView(statusNote, 0, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        body.addView(codeHeader, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout strip = new LinearLayout(activity);
         strip.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         strip.setMinimumHeight(ui.dp(60));
         body.addView(strip, new LinearLayout.LayoutParams(-1, -2));
+
+        // Keep the shooting reference separate from this photo's measured
+        // swatches. It is not copied or printed as though it occurred here.
+        int reference = PhotoStore.reference(activity, entry.uri);
+        TextView resumeColor = ui.label("", 13, CameraScreen.INK);
+        if (reference != 0) {
+            android.graphics.drawable.GradientDrawable chip = ui.rounded(reference, 6, 0x80ffffff);
+            chip.setBounds(0, 0, ui.dp(23), ui.dp(23));
+            resumeColor.setCompoundDrawablesRelative(chip, null, null, null);
+            resumeColor.setCompoundDrawablePadding(ui.dp(9));
+            resumeColor.setText(activity.getString(R.string.series_resume, ScenePalette.hex(reference)));
+            resumeColor.setContentDescription("继续拍同色 " + ScenePalette.hex(reference));
+            resumeColor.setGravity(Gravity.CENTER);
+            resumeColor.setMinHeight(ui.dp(48));
+            resumeColor.setBackground(ui.rounded(CameraScreen.ELEVATED, 12, CameraScreen.LINE));
+            resumeColor.setForeground(ui.ripple(12));
+            resumeColor.setFocusable(true);
+            resumeColor.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
+            LinearLayout.LayoutParams resumeLp = new LinearLayout.LayoutParams(-1, -2);
+            resumeLp.topMargin = ui.dp(8);
+            body.addView(resumeColor, resumeLp);
+        }
 
         LinearLayout styleRow = new LinearLayout(activity);
         styleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1137,7 +1164,7 @@ final class PhotoViewer {
         // printable image. Only the latest paper selection may become exportable.
         class CardPreview {
             volatile int revision;
-            boolean dark, exporting;
+            boolean dark, exporting, choosing;
             Bitmap source, card;
             PhotoStore.PhotoMeta meta;
             TrueHuePrintCard.Samples samples;
@@ -1149,19 +1176,34 @@ final class PhotoViewer {
             void showCodes(TrueHuePrintCard.Samples palette) {
                 if (samples == palette) return;
                 samples = palette;
-                statusNote.setText("sRGB · 点色票复制 HEX");
                 if (samples.selected >= 0) {
                     ColorCodeBar.bindPair(ui, pair, PhotoStore.pickedPreview(appCtx, entry.uri),
                             samples.colors[samples.selected]);
                     if (pair.getChildCount() > 0) {
                         pair.setVisibility(View.VISIBLE);
-                        statusNote.setText("成片五色 · sRGB");
                         copyAll.setText("复制五色");
                     }
                 }
-                ColorCodeBar.bindSwatches(ui, strip, samples);
                 copyAll.setOnClickListener(v -> ColorCodeBar.copy(v, ScenePalette.hexLines(palette.colors)));
-                copyAll.setVisibility(View.VISIBLE);
+                chooseColor.setVisibility(View.VISIBLE);
+                showChoices(false);
+            }
+
+            void showChoices(boolean enabled) {
+                choosing = enabled;
+                statusNote.setText(enabled ? "点色票作为参照，不改变照片颜色"
+                        : pair.getVisibility() == View.VISIBLE ? "成片五色 · sRGB" : "sRGB · 点色票复制 HEX");
+                chooseColor.setText(enabled ? "取消" : "拍同色");
+                chooseColor.setSelected(enabled);
+                copyAll.setVisibility(enabled ? View.GONE : View.VISIBLE);
+                ColorCodeBar.bindSwatches(ui, strip, samples, enabled ? this::shootColor : null);
+            }
+
+            void shootColor(int color) {
+                if (!open() || exporting || color == 0) return;
+                sheet.dismiss();
+                dialog.dismiss();
+                host.onShootColor(color);
             }
 
             void updateButtons() {
@@ -1172,6 +1214,8 @@ final class PhotoViewer {
                 shareCardBtn.setAlpha(enabled ? 1f : .45f);
                 lightPaperBtn.setEnabled(!exporting);
                 darkPaperBtn.setEnabled(!exporting);
+                chooseColor.setEnabled(!exporting);
+                resumeColor.setEnabled(!exporting);
             }
 
             void selectPaper(boolean black) {
@@ -1253,6 +1297,8 @@ final class PhotoViewer {
         }
 
         CardPreview state = new CardPreview();
+        chooseColor.setOnClickListener(v -> state.showChoices(!state.choosing));
+        resumeColor.setOnClickListener(v -> state.shootColor(reference));
         lightPaperBtn.setSelected(true);
         lightPaperBtn.setOnClickListener(v -> state.selectPaper(false));
         darkPaperBtn.setOnClickListener(v -> state.selectPaper(true));
@@ -1301,10 +1347,12 @@ final class PhotoViewer {
         });
     }
 
-    private void addSheetRow(LinearLayout card, String label, View.OnClickListener click) {
+    private void addSheetRow(LinearLayout card, int icon, String label, View.OnClickListener click) {
         TextView row = ui.label(label, 15, CameraScreen.INK);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinHeight(ui.dp(48));
+        row.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0);
+        row.setCompoundDrawablePadding(ui.dp(14));
+        row.setMinHeight(ui.dp(52));
         row.setPaddingRelative(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
         row.setBackground(ui.ripple(12));
         row.setFocusable(true);
@@ -1319,10 +1367,6 @@ final class PhotoViewer {
     private void cleanup() {
         dismissed = true;
         if (cardSheet != null) cardSheet.dismiss();
-        if (bloomAnim != null) {
-            bloomAnim.cancel();
-            bloomAnim = null;
-        }
         if (darkroomStage != null) darkroomStage.setActive(false);
         if (unregisterBack != null) {
             unregisterBack.run();

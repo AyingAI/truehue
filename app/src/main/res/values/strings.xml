@@ -3,4 +3,10 @@
     <string name="current_filter">影调，当前%1$s</string>
     <string name="camera_version">版本 %1$s</string>
     <string name="camera_version_unknown">版本未知</string>
+    <string name="series_reference_count">参照 · %1$d 张</string>
+    <string name="series_match_count">近色 · %1$d 张</string>
+    <string name="series_resume">参照 %1$s　继续拍同色</string>
+    <string name="developing_ready">%1$d 张显影中 · 可继续拍摄</string>
+    <string name="developing_full">%1$d 张显影中 · 请稍候</string>
+    <string name="burst_progress">暗光合成中 %1$d/%2$d</string>
 </resources>

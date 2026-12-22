@@ -77,6 +77,9 @@ final class BayerPipeline {
         float userEvBias = 0f;
         PhotoFilter filter = PhotoFilter.ORIGINAL;
         boolean buildGainmap = false;
+        boolean useNative = RawKernels.AVAILABLE;
+        boolean usedNative;
+        long demosaicMs, denoiseMs, lightingMs, encodeMs;
     }
 
     static final class GainmapData {
@@ -356,6 +359,7 @@ final class BayerPipeline {
     // ==================== TrueHue 2.0 Optical Engine ====================
 
     private GainmapData renderOptical(int rotation, Options opt, StripWriter writer) {
+        long start = System.nanoTime();
         int rot = Math.floorMod(rotation, 360);
         if (rot % 90 != 0) throw new IllegalArgumentException("无效的照片方向");
         int n = width * height;
@@ -366,6 +370,7 @@ final class BayerPipeline {
 
         // Stage A: Parallel Bayer normalization, shading, hot-pixel guard, directional demosaic, CCM.
         demosaicParallel(yPlane, crPlane, cbPlane, wideGamut);
+        long demosaiced = System.nanoTime();
 
         // Stage B: Noise-calibrated joint bilateral chroma denoising + edge-preserving luma cleanup.
         float effSlope = (opt.noiseSlope > 0 ? opt.noiseSlope : opt.iso * 6.5e-7f)
@@ -382,6 +387,7 @@ final class BayerPipeline {
             }
         }
 
+        long denoised = System.nanoTime();
         // Stage C: Peak- and center-weighted scene exposure placement + bright-scene-gated glare anchor.
         SceneStats sceneStats = computeSceneExposure(yPlane, crPlane, cbPlane, opt);
         float exposure = sceneStats.exposure;
@@ -410,8 +416,14 @@ final class BayerPipeline {
         }
 
         // Stage E: OkLab filmic S-curve + perceptual chroma recovery + soft gamut clamp + Ultra HDR gainmap.
-        return encodeFinalParallel(rot, opt, writer, yPlane, crPlane, cbPlane,
+        long lit = System.nanoTime();
+        GainmapData gainmap = encodeFinalParallel(rot, opt, writer, yPlane, crPlane, cbPlane,
                 sceneStats, effSlope, baseGrid, baseW, baseH, shadowBoost, noisy);
+        opt.demosaicMs = (demosaiced - start) / 1_000_000;
+        opt.denoiseMs = (denoised - demosaiced) / 1_000_000;
+        opt.lightingMs = (lit - denoised) / 1_000_000;
+        opt.encodeMs = (System.nanoTime() - lit) / 1_000_000;
+        return gainmap;
     }
 
     private void demosaicParallel(float[] yOut, float[] crOut, float[] cbOut, boolean wideGamut) {
@@ -608,6 +620,9 @@ final class BayerPipeline {
         float[] outCr = new float[capacity], outCb = new float[capacity];
 
         final float invLVar = 1f / 0.14f;
+        // The spatial component is constant across every pixel of both passes.
+        float[] spatial = new float[radius * 2 + 1];
+        for (int d = -radius; d <= radius; d++) spatial[d + radius] = 1f / (1f + 0.35f * d * d);
         int previousTop = 0, prepared = 0;
         for (int first = 0; first < hh; first += bandRows) {
             int end = Math.min(hh, first + bandRows);
@@ -650,7 +665,7 @@ final class BayerPipeline {
                         for (int dx = -radius; dx <= radius; dx++) {
                             int nx = Math.max(0, Math.min(hw - 1, x + dx));
                             int nIdx = rowOff + nx;
-                            float wS = 1f / (1f + 0.35f * dx * dx);
+                            float wS = spatial[dx + radius];
                             float dL = logYH[nIdx] - logC;
                             float wL = 1f / (1f + dL * dL * invLVar);
                             float dCr = crH[nIdx] - crC;
@@ -690,7 +705,7 @@ final class BayerPipeline {
                         for (int dy = -radius; dy <= radius; dy++) {
                             int ny = Math.max(0, Math.min(hh - 1, hy + dy));
                             int nIdx = (ny - top) * hw + x;
-                            float wS = 1f / (1f + 0.35f * dy * dy);
+                            float wS = spatial[dy + radius];
                             float dL = logYH[nIdx] - logC;
                             float wL = 1f / (1f + dL * dL * invLVar);
                             float dCr = tmpCr[nIdx] - crC;
@@ -982,18 +997,43 @@ final class BayerPipeline {
                 : smoothStep((0.25f - sceneStats.p50) / 0.18f);
         final float dimBoost = rawDim * (1f - 0.55f * smoothStep((effSlope - 4e-4f) / 1.2e-3f));
 
+        // Use the same calibration, transfer function and curves in both implementations.
+        // Keep partial Bayer quads and unusual sizes on the reference path.
+        boolean nativeStrips = opt.useNative && RawKernels.AVAILABLE && baseGrid != null
+                && width % 4 == 0 && height % 4 == 0 && filter != null;
+        opt.usedNative = false;
+        float[] kernel = nativeStrips ? new float[12 + 4 * 9] : null;
+        if (nativeStrips) {
+            float[] parameters = {exposure, blackVeil, lumR, lumG, lumB, shadowBoost, noisy, dimBoost,
+                    clarityGain, invLogMaxRatio, filter.shadows, filter.highlights};
+            System.arraycopy(parameters, 0, kernel, 0, 12);
+            System.arraycopy(toLms, 0, kernel, 12, 9);
+            System.arraycopy(fromLms, 0, kernel, 21, 9);
+            System.arraycopy(LMS_TO_LAB, 0, kernel, 30, 9);
+            System.arraycopy(LAB_TO_LMS, 0, kernel, 39, 9);
+        }
+
         int stripRows = Math.min(height, STRIP_HEIGHT);
         int stripCount = (height + stripRows - 1) / stripRows;
         int workers = width * height >= 262_144 ? Math.min(8, stripCount) : 1;
 
         runStrips(stripCount, workers, (s0, s1) -> {
             int[] pixels = new int[width * stripRows];
+            byte[] gainStrip = nativeStrips && gainPixels != null ? new byte[width * stripRows / 16] : null;
             float[] labL = new float[3];
             float[] labC = new float[3];
             float[] rgbOut = new float[3];
             for (int s = s0; s < s1; s++) {
                 int y0 = s * stripRows;
                 int count = Math.min(stripRows, height - y0);
+                if (nativeStrips && RawKernels.encode(yPlane, crPlane, cbPlane, baseGrid,
+                        width, y0, count, rotation, kernel, OPTICAL_FILMIC, PhotoFilter.ENCODE, pixels, gainStrip)) {
+                    if (s == 0) opt.usedNative = true;
+                    if (gainStrip != null)
+                        rotateGainStrip(gainStrip, gainPixels, rotation, y0 / 4, count / 4);
+                    writeRotatedStrip(writer, rotation, y0, count, pixels);
+                    continue;
+                }
                 for (int dy = 0; dy < count; dy++) {
                     int y = y0 + dy;
                     int index, step;
@@ -1081,6 +1121,13 @@ final class BayerPipeline {
                         if (Math.max(Math.abs(r - g), Math.abs(g - b)) < 1e-5f) {
                             float mapped = Math.max(0f, Math.min(1f, opticalFilmic(lum)));
                             r = g = b = mapped;
+                        } else if (peakHdr <= .28f && dimBoost == 0f) {
+                            // Below the shoulder with no chroma recovery, the OKLab
+                            // round trip is the identity. Scale linear RGB directly.
+                            float gain = lum > 1e-6f ? opticalFilmic(lum) / lum : 0f;
+                            r *= gain;
+                            g *= gain;
+                            b *= gain;
                         } else {
                             float lumMapped = opticalFilmic(lum);
                             float tmScale = lum > 1e-6f ? lumMapped / lum : 0f;
@@ -1104,7 +1151,6 @@ final class BayerPipeline {
 
                             float hiBlend = smoothStep((peakHdr - 0.28f) / 0.22f);
                             float cTarget = cL;
-                            float aBase = aL, bBase = bL_ok;
                             if (hiBlend > 0f) {
                                 rgbToOklab(opticalFilmic(r), opticalFilmic(g), opticalFilmic(b), toLms, labC);
                                 float peakExcess = smoothStep((peakHdr - 0.40f) / 0.45f);
@@ -1114,12 +1160,6 @@ final class BayerPipeline {
                                 float cC = (float) Math.sqrt(labC[1] * labC[1] + labC[2] * labC[2]);
                                 float beta = Math.min(0.97f, 0.72f + 0.25f * peakExcess) * hiBlend * (1f - 0.20f * skin);
                                 cTarget = cL + beta * (cC - cL);
-                                float hueRoll = 0.40f * smoothStep((peakHdr - 0.55f) / 0.45f) * (1f - 0.50f * skin);
-                                if (hueRoll > 0f && cC > 1e-5f && cL > 1e-5f) {
-                                    float sc = cL / cC;
-                                    aBase = aL + hueRoll * (labC[1] * sc - aL);
-                                    bBase = bL_ok + hueRoll * (labC[2] * sc - bL_ok);
-                                }
                             }
 
                             // A small, hue-independent recovery in low light only.
@@ -1133,10 +1173,11 @@ final class BayerPipeline {
                                 cTarget *= 1f + .05f * dimBoost * lGate * cGate * peakBrake * (1f - .50f * skin);
                             }
 
-                            float baseMag = (float) Math.sqrt(aBase * aBase + bBase * bBase);
-                            float scaleC = baseMag > 1e-6f ? cTarget / baseMag : 0f;
-                            float aT = aBase * scaleC;
-                            float bT = bBase * scaleC;
+                            // The per-channel curve informs only lightness and
+                            // chroma. Keep the calibrated hue even in highlights.
+                            float scaleC = cL > 1e-6f ? cTarget / cL : 0f;
+                            float aT = aL * scaleC;
+                            float bT = bL_ok * scaleC;
 
                             oklabToRgb(lTarget, aT, bT, fromLms, rgbOut);
                             if (rgbOut[0] < 0f || rgbOut[1] < 0f || rgbOut[2] < 0f
@@ -1163,6 +1204,21 @@ final class BayerPipeline {
                             r = Math.max(0f, Math.min(1f, rgbOut[0]));
                             g = Math.max(0f, Math.min(1f, rgbOut[1]));
                             b = Math.max(0f, Math.min(1f, rgbOut[2]));
+
+                            // Leave headroom for texture in saturated highlights.
+                            // A shared linear gain cannot rotate the OKLab hue.
+                            // The shoulder joins at unit slope and leaves whites alone.
+                            float peak = Math.max(r, Math.max(g, b));
+                            if (peak > .84f) {
+                                float span = peak - Math.min(r, Math.min(g, b));
+                                float weight = smoothStep((span - .15f) / .45f);
+                                float excess = peak - .84f;
+                                float rolled = .84f + excess / (1f + 3.5f * excess);
+                                float gain = 1f - weight * (peak - rolled) / peak;
+                                r *= gain;
+                                g *= gain;
+                                b *= gain;
+                            }
                         }
 
                         if (gainPixels != null && (x & 3) == 1 && (y & 3) == 1) {
@@ -1192,6 +1248,22 @@ final class BayerPipeline {
         });
 
         return gainPixels == null ? null : new GainmapData(gainPixels, gw, gh, maxGainRatio);
+    }
+
+    private void rotateGainStrip(byte[] strip, byte[] out, int rotation, int first, int rows) {
+        int w = width / 4, h = height / 4;
+        for (int y = first; y < first + rows; y++) {
+            int src = (y - first) * w;
+            for (int x = 0; x < w; x++) {
+                int dst = switch (rotation) {
+                    case 90 -> x * h + h - 1 - y;
+                    case 180 -> (h - y) * w - 1 - x;
+                    case 270 -> (w - 1 - x) * h + y;
+                    default -> y * w + x;
+                };
+                out[dst] = strip[src + x];
+            }
+        }
     }
 
     private static void rgbToOklab(float r, float g, float b, float[] toLms, float[] out) {
